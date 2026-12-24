@@ -1739,11 +1739,14 @@ async fn start_tunnel(app: Arc<App>) -> Result<String, String> {
             drop(st);
             for _ in 0..180 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let st = app.st.lock().unwrap();
-                if !st.tunnel_url.is_empty() {
-                    return Ok(st.tunnel_url.clone());
+                let (url, starting) = {
+                    let st = app.st.lock().unwrap();
+                    (st.tunnel_url.clone(), st.tunnel_starting)
+                };
+                if !url.is_empty() {
+                    return Ok(url);
                 }
-                if !st.tunnel_starting {
+                if !starting {
                     break;
                 }
             }

@@ -1,0 +1,64 @@
+name: build
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["dist/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            out: cdnrust-linux-amd64
+          - target: aarch64-unknown-linux-musl
+            out: cdnrust-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: toolchain
+        run: |
+          rustup target add ${{ matrix.target }}
+          pip install cargo-zigbuild
+      - name: build
+        run: cargo zigbuild --release --target ${{ matrix.target }}
+      - name: stage
+        run: |
+          mkdir -p out
+          cp target/${{ matrix.target }}/release/cdnrust out/${{ matrix.out }}
+          chmod +x out/${{ matrix.out }}
+          file out/${{ matrix.out }} || true
+          ls -l out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.out }}
+          path: out/${{ matrix.out }}
+  dist:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: commit dist
+        run: |
+          mkdir -p dist
+          cp artifacts/cdnrust-linux-amd64/cdnrust-linux-amd64 dist/
+          cp artifacts/cdnrust-linux-arm64/cdnrust-linux-arm64 dist/
+          chmod +x dist/cdnrust-linux-*
+          cd dist && sha256sum cdnrust-linux-amd64 cdnrust-linux-arm64 > sha256.txt && cat sha256.txt && ls -l
+          cd ..
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add dist
+          if git diff --cached --quiet; then echo "dist unchanged"; else
+            git commit -m "dist: rust binaries [skip ci]"
+            git push
+          fi

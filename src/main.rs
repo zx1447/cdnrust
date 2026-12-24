@@ -1,0 +1,2679 @@
+// cdnrust: Rust 版 CDN 单二进制 —— 哪吒探针 + 中文面板 + VLESS/Trojan WS 代理。
+// 行为与 cdnnzdailijs（全 JS 版）对齐：单端口分流、代理默认关、直连默认、
+// UUID 按公网 IP 派生、控制台静默、面板哨兵自动临时隧道。
+// 环境变量：NZ_SERVER / NZ_CLIENT_SECRET / NZ_UUID / NZ_TLS / NZ_REPORT_DELAY /
+//   NZ_DISABLE_COMMAND / PROXY_UUID / PANEL_PASSWORD / PROXY=on|off / PUBLIC_HOST /
+//   ALLOCATED_PORT|SERVER_PORT|PORT / INDEX_INTERNAL_PORT / PANEL_WATCH=off
+mod config;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use bytes::Bytes;
+use sha1::{Digest as _, Sha1};
+use sha2::{Digest as _, Sha224, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Notify;
+
+// ---------------- 配置与状态 ----------------
+fn env_or(k: &str, d: &str) -> String {
+    std::env::var(k).unwrap_or_else(|_| d.to_string())
+}
+fn decode_parts(parts: &[&str]) -> String {
+    let joined: String = parts.concat();
+    B64.decode(joined)
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default()
+}
+struct Cfg {
+    nz_server: String,
+    nz_secret: String,
+    nz_tls: bool,
+    nz_delay: u64,
+    disable_command: bool,
+    panel_password: String,
+    proxy_on: bool,
+    mux_port: u16,
+    diary_port: u16,
+    public_host: String,
+    sentinel: bool,
+}
+impl Cfg {
+    fn load() -> Cfg {
+        let server = {
+            let e = env_or("NZ_SERVER", "");
+            if e.is_empty() { decode_parts(config::SERVER_PARTS) } else { e }
+        };
+        let secret = {
+            let e = env_or("NZ_CLIENT_SECRET", "");
+            if e.is_empty() { decode_parts(config::KEY_PARTS) } else { e }
+        };
+        let tls_env = std::env::var("NZ_TLS").unwrap_or_default();
+        let mux = ["ALLOCATED_PORT", "SERVER_PORT", "PORT"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .filter_map(|v| v.parse::<u16>().ok())
+            .next()
+            .unwrap_or(3000);
+        Cfg {
+            nz_server: server,
+            nz_secret: secret,
+            nz_tls: !matches!(tls_env.to_lowercase().as_str(), "0" | "false" | "no"),
+            nz_delay: env_or("NZ_REPORT_DELAY", "4").parse::<u64>().unwrap_or(4).max(1),
+            disable_command: matches!(
+                env_or("NZ_DISABLE_COMMAND", "").to_lowercase().as_str(),
+                "1" | "true" | "yes"
+            ),
+            panel_password: env_or("PANEL_PASSWORD", "1715"),
+            proxy_on: matches!(
+                env_or("PROXY", "").to_lowercase().as_str(),
+                "on" | "1" | "true" | "yes"
+            ),
+            mux_port: mux,
+            diary_port: env_or("INDEX_INTERNAL_PORT", "18083").parse().unwrap_or(18083),
+            public_host: env_or("PUBLIC_HOST", ""),
+            sentinel: !matches!(
+                env_or("PANEL_WATCH", "").to_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            ),
+        }
+    }
+}
+
+struct State {
+    running: bool,
+    typ: String,  // vless | trojan
+    mode: String, // direct | tunnel
+    tunnel_url: String,
+    tunnel_child: Option<tokio::process::Child>,
+    tunnel_starting: bool,
+    uuid: String,
+    node_id: String,
+    public_ip: String,
+    nezha_online: bool,
+    nezha_uuid: String,
+    logs: Vec<String>,
+}
+struct App {
+    cfg: Cfg,
+    st: Mutex<State>,
+    writable: PathBuf,
+}
+impl App {
+    fn log(&self, line: &str) {
+        let s = format!("[{}] [cdnrust] {}", iso_now(), line);
+        // 日志落 nzbg（与 JS 版同路径），控制台静默
+        let f = Path::new("node_modules/.cache/nzbg");
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            use std::io::Write;
+            let _ = writeln!(fh, "{}", s);
+        }
+        let mut st = self.st.lock().unwrap();
+        st.logs.push(s);
+        if st.logs.len() > 100 {
+            st.logs.remove(0);
+        }
+    }
+}
+fn iso_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 简化 ISO（UTC），不引入 chrono
+    let (y, mo, d, h, mi, s) = civil(secs);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z", y, mo, d, h, mi, s)
+}
+fn civil(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant civil_from_days
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as u64, m, d, h, mi, s)
+}
+
+// 智能选写入目录：/tmp 能写且剩余 >=120MB 用 /tmp，否则 node_modules/.cache
+fn writable_dir() -> PathBuf {
+    let tmp = std::env::temp_dir();
+    let ok = (|| -> bool {
+        if let Some(free) = statvfs_free(&tmp) {
+            if free < 120 * 1024 * 1024 {
+                return false;
+            }
+        }
+        let probe = tmp.join(format!(".wtest-{}", std::process::id()));
+        if std::fs::write(&probe, b"ok").is_err() {
+            return false;
+        }
+        let _ = std::fs::remove_file(&probe);
+        true
+    })();
+    if ok {
+        return tmp;
+    }
+    let d = PathBuf::from("node_modules/.cache");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+fn statvfs_free(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        Some(st.f_bavail as u64 * st.f_frsize as u64)
+    }
+}
+fn statvfs_total_used(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        let total = st.f_blocks as u64 * st.f_frsize as u64;
+        let used = (st.f_blocks - st.f_bfree) as u64 * st.f_frsize as u64;
+        Some((total, used))
+    }
+}
+
+// ---------------- 哈希 / UUID ----------------
+fn sha256_hex(s: &str) -> String {
+    let h = Sha256::digest(s.as_bytes());
+    h.iter().map(|b| format!("{:02x}", b)).collect()
+}
+fn uuid_from_seed(seed: &str) -> String {
+    let mut h = Sha256::digest(format!("nezha-agent-uuid:{}", seed).as_bytes()).to_vec();
+    h[6] = (h[6] & 0x0f) | 0x40;
+    h[8] = (h[8] & 0x3f) | 0x80;
+    let x: String = h[..16].iter().map(|b| format!("{:02x}", b)).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &x[0..8],
+        &x[8..12],
+        &x[12..16],
+        &x[16..20],
+        &x[20..32]
+    )
+}
+fn hmac_sha256_hex(key: &str, msg: &str) -> String {
+    let mut k = key.as_bytes().to_vec();
+    if k.len() > 64 {
+        k = Sha256::digest(&k).to_vec();
+    }
+    k.resize(64, 0);
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let inner = Sha256::digest([ipad.as_slice(), msg.as_bytes()].concat());
+    let outer = Sha256::digest([opad.as_slice(), inner.as_slice()].concat());
+    outer.iter().map(|b| format!("{:02x}", b)).collect()
+}
+fn rand_hex(n: usize) -> String {
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut buf);
+    }
+    buf.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+// ---------------- 出站连接（支持 HTTPS_PROXY CONNECT，Percher 类平台） ----------------
+fn egress_proxy() -> Option<(String, u16)> {
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim().to_string();
+            let rest = v
+                .strip_prefix("http://")
+                .or_else(|| v.strip_prefix("https://"))
+                .unwrap_or(&v);
+            let hostport = rest.split('/').next().unwrap_or("");
+            if let Some((h, p)) = hostport.rsplit_once(':') {
+                if let Ok(port) = p.parse::<u16>() {
+                    return Some((h.to_string(), port));
+                }
+            }
+            if !hostport.is_empty() {
+                return Some((hostport.to_string(), 8080));
+            }
+        }
+    }
+    None
+}
+async fn tcp_connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    if let Some((ph, pp)) = egress_proxy() {
+        let mut sock = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((ph.as_str(), pp)))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "egress connect timeout"))??;
+        let req = format!(
+            "CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\n\r\n",
+            h = host,
+            p = port
+        );
+        sock.write_all(req.as_bytes()).await?;
+        // 读响应头到 \r\n\r\n
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let head_end;
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(15), sock.read(&mut tmp))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "egress CONNECT timeout"))??;
+            if n == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "egress closed"));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                head_end = pos + 4;
+                break;
+            }
+            if buf.len() > 16384 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "egress head too large"));
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        if !(head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                format!("egress CONNECT {}", head.lines().next().unwrap_or("")),
+            ));
+        }
+        if buf.len() > head_end {
+            // CONNECT 后多读的字节极少见；丢弃会坏协议，这里直接报错重连更安全
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "egress extra bytes"));
+        }
+        return Ok(sock);
+    }
+    tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))?
+}
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+// TLS 客户端（webpki 根证书）
+fn tls_connector(alpn: &[&[u8]]) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+async fn tls_connect(
+    host: &str,
+    port: u16,
+    alpn: &[&[u8]],
+) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let sock = tcp_connect(host, port).await?;
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    tls_connector(alpn)
+        .connect(name, sock)
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e.to_string()))
+}
+
+// 简单 HTTPS GET（跟随重定向），返回 (status, headers小写map, body)
+async fn https_get(url: &str, max_body: usize) -> Result<(u16, HashMap<String, String>, Vec<u8>), String> {
+    let mut cur = url.to_string();
+    for _ in 0..7 {
+        let (host, port, path) = parse_url(&cur).ok_or("bad url")?;
+        let mut stream = tls_connect(&host, port, &[b"http/1.1"])
+            .await
+            .map_err(|e| e.to_string())?;
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cdnrust\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+            path, host
+        );
+        stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        let mut raw: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 16384];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(60), stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    raw.extend_from_slice(&tmp[..n]);
+                    if raw.len() > max_body + 65536 {
+                        break;
+                    }
+                }
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => return Err("https read timeout".into()),
+            }
+        }
+        let pos = find_subslice(&raw, b"\r\n\r\n").ok_or("no http head")?;
+        let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+        let mut lines = head.lines();
+        let status: u16 = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut headers = HashMap::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+            }
+        }
+        let body_raw = &raw[pos + 4..];
+        if [301, 302, 303, 307, 308].contains(&status) {
+            if let Some(loc) = headers.get("location") {
+                cur = if loc.starts_with("http") {
+                    loc.clone()
+                } else {
+                    format!("https://{}{}", host, loc)
+                };
+                continue;
+            }
+        }
+        let body = if headers.get("transfer-encoding").map(|v| v.contains("chunked")).unwrap_or(false) {
+            dechunk(body_raw)
+        } else {
+            body_raw.to_vec()
+        };
+        return Ok((status, headers, body));
+    }
+    Err("too many redirects".into())
+}
+fn dechunk(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let line_end = match find_subslice(&raw[i..], b"\r\n") {
+            Some(p) => i + p,
+            None => break,
+        };
+        let size_str = String::from_utf8_lossy(&raw[i..line_end]).trim().to_string();
+        let size = usize::from_str_radix(size_str.split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        let start = line_end + 2;
+        let end = (start + size).min(raw.len());
+        out.extend_from_slice(&raw[start..end]);
+        i = end + 2;
+    }
+    out
+}
+fn parse_url(url: &str) -> Option<(String, u16, String)> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(443)),
+        None => (hostport.to_string(), 443),
+    };
+    Some((host, port, path.to_string()))
+}
+async fn fetch_public_ip() -> String {
+    match tokio::time::timeout(Duration::from_secs(8), https_get("https://api.ipify.org", 256)).await {
+        Ok(Ok((200, _, body))) => String::from_utf8_lossy(&body).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+// ---------------- protobuf 手工编解码（与 JS 版同字段号） ----------------
+fn pb_varint(mut n: u64, out: &mut Vec<u8>) {
+    loop {
+        let b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+fn pb_uint(field: u64, n: u64, out: &mut Vec<u8>) {
+    if n == 0 {
+        return;
+    }
+    pb_varint(field << 3, out);
+    pb_varint(n, out);
+}
+fn pb_bool(field: u64, b: bool, out: &mut Vec<u8>) {
+    if b {
+        pb_varint(field << 3, out);
+        out.push(1);
+    }
+}
+fn pb_double(field: u64, x: f64, out: &mut Vec<u8>) {
+    if x == 0.0 {
+        return;
+    }
+    out.push(((field << 3) | 1) as u8);
+    out.extend_from_slice(&x.to_le_bytes());
+}
+fn pb_float(field: u64, x: f32, out: &mut Vec<u8>) {
+    if x == 0.0 {
+        return;
+    }
+    out.push(((field << 3) | 5) as u8);
+    out.extend_from_slice(&x.to_le_bytes());
+}
+fn pb_bytes(field: u64, buf: &[u8], out: &mut Vec<u8>) {
+    if buf.is_empty() {
+        return;
+    }
+    pb_varint((field << 3) | 2, out);
+    pb_varint(buf.len() as u64, out);
+    out.extend_from_slice(buf);
+}
+fn pb_str(field: u64, s: &str, out: &mut Vec<u8>) {
+    pb_bytes(field, s.as_bytes(), out);
+}
+#[derive(Clone)]
+enum PbVal {
+    Num(u64),
+    Bytes(Vec<u8>),
+}
+fn pb_decode(buf: &[u8]) -> HashMap<u64, Vec<PbVal>> {
+    let mut fields: HashMap<u64, Vec<PbVal>> = HashMap::new();
+    let mut i = 0usize;
+    let read_varint = |buf: &[u8], i: &mut usize| -> u64 {
+        let mut v: u64 = 0;
+        let mut shift = 0;
+        while *i < buf.len() {
+            let b = buf[*i];
+            *i += 1;
+            v |= ((b & 0x7f) as u64) << shift;
+            shift += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        v
+    };
+    while i < buf.len() {
+        let tag = read_varint(buf, &mut i);
+        let field = tag >> 3;
+        let wire = tag & 7;
+        let val = match wire {
+            0 => PbVal::Num(read_varint(buf, &mut i)),
+            1 => {
+                let v = buf.get(i..i + 8).unwrap_or(&[]).to_vec();
+                i += 8;
+                PbVal::Bytes(v)
+            }
+            5 => {
+                let v = buf.get(i..i + 4).unwrap_or(&[]).to_vec();
+                i += 4;
+                PbVal::Bytes(v)
+            }
+            2 => {
+                let len = read_varint(buf, &mut i) as usize;
+                let v = buf.get(i..(i + len).min(buf.len())).unwrap_or(&[]).to_vec();
+                i += len;
+                PbVal::Bytes(v)
+            }
+            _ => break,
+        };
+        fields.entry(field).or_default().push(val);
+    }
+    fields
+}
+fn pb_num(f: &HashMap<u64, Vec<PbVal>>, field: u64) -> u64 {
+    match f.get(&field).and_then(|v| v.first()) {
+        Some(PbVal::Num(n)) => *n,
+        _ => 0,
+    }
+}
+fn pb_text(f: &HashMap<u64, Vec<PbVal>>, field: u64) -> String {
+    match f.get(&field).and_then(|v| v.first()) {
+        Some(PbVal::Bytes(b)) => String::from_utf8_lossy(b).to_string(),
+        _ => String::new(),
+    }
+}
+fn grpc_frame(msg: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(5 + msg.len());
+    out.push(0);
+    out.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+    out.extend_from_slice(msg);
+    Bytes::from(out)
+}
+struct GrpcParser {
+    buf: Vec<u8>,
+}
+impl GrpcParser {
+    fn new() -> Self {
+        GrpcParser { buf: Vec::new() }
+    }
+    fn feed(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        self.buf.extend_from_slice(chunk);
+        let mut msgs = Vec::new();
+        while self.buf.len() >= 5 {
+            let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+            if self.buf.len() < 5 + len {
+                break;
+            }
+            msgs.push(self.buf[5..5 + len].to_vec());
+            self.buf.drain(..5 + len);
+        }
+        msgs
+    }
+}
+
+// ---------------- 系统指标 ----------------
+fn read_text(p: &str) -> String {
+    std::fs::read_to_string(p).unwrap_or_default()
+}
+static PREV_CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+fn cpu_percent() -> f64 {
+    let stat = read_text("/proc/stat");
+    let line = stat.lines().next().unwrap_or("");
+    let parts: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    if parts.len() < 4 {
+        return 0.0;
+    }
+    let idle = parts[3] + parts.get(4).copied().unwrap_or(0);
+    let total: u64 = parts.iter().sum();
+    let mut prev = PREV_CPU.lock().unwrap();
+    let pct = match *prev {
+        Some((pi, pt)) if total > pt => 100.0 * (1.0 - (idle - pi) as f64 / (total - pt) as f64),
+        _ => 0.0,
+    };
+    *prev = Some((idle, total));
+    pct.clamp(0.0, 100.0)
+}
+fn mem_info() -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    for l in read_text("/proc/meminfo").lines() {
+        if let Some((k, v)) = l.split_once(':') {
+            let kb: u64 = v
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            out.insert(k.to_string(), kb * 1024);
+        }
+    }
+    if out.get("MemTotal").copied().unwrap_or(0) == 0 {
+        // cgroup 限额兜底
+        for p in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            if let Ok(v) = read_text(p).trim().parse::<u64>() {
+                if v > 0 && v < 1125899906842624 {
+                    out.insert("MemTotal".into(), v);
+                    break;
+                }
+            }
+        }
+    }
+    if out.get("MemTotal").copied().unwrap_or(0) == 0 {
+        if let Ok(mb) = std::env::var("NZ_MEM_TOTAL_MB") {
+            if let Ok(v) = mb.parse::<u64>() {
+                out.insert("MemTotal".into(), v * 1048576);
+            }
+        }
+    }
+    out
+}
+fn net_totals() -> (u64, u64) {
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for l in read_text("/proc/net/dev").lines().skip(2) {
+        if let Some((name, rest)) = l.split_once(':') {
+            if name.trim() == "lo" {
+                continue;
+            }
+            let f: Vec<u64> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            rx += f.first().copied().unwrap_or(0);
+            tx += f.get(8).copied().unwrap_or(0);
+        }
+    }
+    (rx, tx)
+}
+fn disk_info() -> (u64, u64) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    for d in [cwd.as_path(), Path::new("/"), Path::new("/tmp")] {
+        if let Some((total, used)) = statvfs_total_used(d) {
+            if total > 0 {
+                return (total.max(used), used);
+            }
+            if used > 0 {
+                return (used, used);
+            }
+        }
+    }
+    if let Ok(mb) = std::env::var("NZ_DISK_TOTAL_MB") {
+        if let Ok(v) = mb.parse::<u64>() {
+            return (v * 1048576, 0);
+        }
+    }
+    (0, 0)
+}
+fn uptime_secs() -> u64 {
+    read_text("/proc/uptime")
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64
+}
+fn load_avg() -> (f64, f64, f64) {
+    let t = read_text("/proc/loadavg");
+    let f: Vec<f64> = t.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+    (
+        f.first().copied().unwrap_or(0.0),
+        f.get(1).copied().unwrap_or(0.0),
+        f.get(2).copied().unwrap_or(0.0),
+    )
+}
+fn cpu_count_model() -> (usize, String) {
+    let info = read_text("/proc/cpuinfo");
+    let count = info.matches("processor").count().max(1);
+    let model = info
+        .lines()
+        .find(|l| l.starts_with("model name"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    (count, model)
+}
+fn host_message() -> Vec<u8> {
+    let rel = read_text("/etc/os-release");
+    let get = |k: &str| -> String {
+        rel.lines()
+            .find(|l| l.starts_with(&format!("{}=", k)))
+            .map(|l| l.split_once('=').map(|(_, v)| v.trim_matches('"').to_string()).unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let name = {
+        let n = get("NAME");
+        if n.is_empty() { "Linux".into() } else { n }
+    };
+    let ver = get("VERSION_ID");
+    let (cpus, model) = cpu_count_model();
+    let mem = mem_info();
+    let disk = disk_info();
+    let virt = if Path::new("/.dockerenv").exists() || std::env::var("container").is_ok() {
+        "docker"
+    } else {
+        ""
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut out = Vec::new();
+    pb_str(1, &name, &mut out);
+    pb_str(2, &ver, &mut out);
+    pb_str(3, &format!("{} {} Virtual Core", model, cpus), &mut out);
+    pb_uint(4, mem.get("MemTotal").copied().unwrap_or(0), &mut out);
+    pb_uint(5, disk.0, &mut out);
+    pb_uint(6, mem.get("SwapTotal").copied().unwrap_or(0), &mut out);
+    pb_str(7, std::env::consts::ARCH, &mut out);
+    pb_str(8, virt, &mut out);
+    pb_uint(9, now.saturating_sub(uptime_secs()), &mut out);
+    pb_str(10, "9.9.9", &mut out);
+    out
+}
+static PREV_NET: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+fn state_message() -> Vec<u8> {
+    let mem = mem_info();
+    let disk = disk_info();
+    let net = net_totals();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let (mut in_sp, mut out_sp) = (0u64, 0u64);
+    {
+        let mut prev = PREV_NET.lock().unwrap();
+        if let Some((prx, ptx, pat)) = *prev {
+            if now_ms > pat {
+                let sec = (now_ms - pat) as f64 / 1000.0;
+                in_sp = ((net.0.saturating_sub(prx)) as f64 / sec) as u64;
+                out_sp = ((net.1.saturating_sub(ptx)) as f64 / sec) as u64;
+            }
+        }
+        *prev = Some((net.0, net.1, now_ms));
+    }
+    let load = load_avg();
+    let mem_total = mem.get("MemTotal").copied().unwrap_or(0);
+    let mem_avail = mem
+        .get("MemAvailable")
+        .or_else(|| mem.get("MemFree"))
+        .copied()
+        .unwrap_or(0);
+    let swap_total = mem.get("SwapTotal").copied().unwrap_or(0);
+    let swap_free = mem.get("SwapFree").copied().unwrap_or(0);
+    let mut out = Vec::new();
+    pb_double(1, cpu_percent(), &mut out);
+    pb_uint(2, mem_total.saturating_sub(mem_avail), &mut out);
+    pb_uint(3, swap_total.saturating_sub(swap_free), &mut out);
+    pb_uint(4, disk.1, &mut out);
+    pb_uint(5, net.0, &mut out);
+    pb_uint(6, net.1, &mut out);
+    pb_uint(7, in_sp, &mut out);
+    pb_uint(8, out_sp, &mut out);
+    pb_uint(9, uptime_secs(), &mut out);
+    pb_double(10, load.0, &mut out);
+    pb_double(11, load.1, &mut out);
+    pb_double(12, load.2, &mut out);
+    // 13/14/15 连接数/进程数关闭（与 JS 版一致，写 0 被 protobuf 省略）
+    out
+}
+
+// ---------------- 哪吒探针（HTTP/2 gRPC，与 JS 版同协议） ----------------
+async fn resolve_nezha_uuid(app: &Arc<App>) -> String {
+    if let Ok(u) = std::env::var("NZ_UUID") {
+        if !u.is_empty() {
+            return u;
+        }
+    }
+    let ip = fetch_public_ip().await;
+    if !ip.is_empty() {
+        app.st.lock().unwrap().public_ip = ip.clone();
+        return uuid_from_seed(&ip);
+    }
+    let file = std::env::temp_dir().join(".nzrs-uuid");
+    if let Ok(saved) = std::fs::read_to_string(&file) {
+        let s = saved.trim();
+        if s.len() == 36 {
+            return s.to_string();
+        }
+    }
+    let u = uuid_from_seed(&rand_hex(16));
+    let _ = std::fs::write(&file, &u);
+    u
+}
+
+type H2Send = h2::client::SendRequest<Bytes>;
+fn nz_request(app: &App, authority: &str, path: &str) -> http::Request<()> {
+    let scheme = if app.cfg.nz_tls { "https" } else { "http" };
+    let uuid = app.st.lock().unwrap().nezha_uuid.clone();
+    http::Request::builder()
+        .method("POST")
+        .uri(format!("{}://{}{}", scheme, authority, path))
+        .header("content-type", "application/grpc")
+        .header("user-agent", "grpc-go/1.64.0")
+        .header("te", "trailers")
+        // 连字符版必须带：CF Tunnel/反代会剥下划线头
+        .header("client-secret", &app.cfg.nz_secret)
+        .header("client-uuid", &uuid)
+        .header("client_secret", &app.cfg.nz_secret)
+        .header("client_uuid", &uuid)
+        .body(())
+        .unwrap()
+}
+async fn nz_unary(
+    app: &Arc<App>,
+    send: &mut H2Send,
+    authority: &str,
+    path: &str,
+    msg: Vec<u8>,
+) -> Result<HashMap<u64, Vec<PbVal>>, String> {
+    let req = nz_request(app, authority, path);
+    let mut sender = send.clone();
+    let fut = async move {
+        sender.ready().await.map_err(|e| e.to_string())?;
+        let (resp_fut, mut stream) = sender.send_request(req, false).map_err(|e| e.to_string())?;
+        stream.send_data(grpc_frame(&msg), true).map_err(|e| e.to_string())?;
+        let resp = resp_fut.await.map_err(|e| e.to_string())?;
+        let mut body = resp.into_body();
+        let mut parser = GrpcParser::new();
+        let mut out = HashMap::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            let _ = body.flow_control().release_capacity(chunk.len());
+            for m in parser.feed(&chunk) {
+                out = pb_decode(&m);
+            }
+        }
+        if let Some(trailers) = body.trailers().await.map_err(|e| e.to_string())? {
+            let status = trailers
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if status != "0" {
+                let msg = trailers
+                    .get("grpc-message")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                return Err(format!("{} grpc-status={} {}", path, status, msg));
+            }
+        }
+        Ok(out)
+    };
+    tokio::time::timeout(Duration::from_secs(20), fut)
+        .await
+        .map_err(|_| format!("{} timeout", path))?
+}
+
+async fn nz_report_geoip(app: &Arc<App>, send: &mut H2Send, authority: &str) {
+    let mut ip = app.st.lock().unwrap().public_ip.clone();
+    if ip.is_empty() {
+        ip = fetch_public_ip().await;
+        if !ip.is_empty() {
+            app.st.lock().unwrap().public_ip = ip.clone();
+        }
+    }
+    if ip.is_empty() {
+        return;
+    }
+    let is6 = ip.contains(':');
+    let mut ip_msg = Vec::new();
+    pb_str(1, if is6 { "" } else { &ip }, &mut ip_msg);
+    pb_str(2, if is6 { &ip } else { "" }, &mut ip_msg);
+    let mut msg = Vec::new();
+    pb_bool(1, is6, &mut msg);
+    pb_bytes(2, &ip_msg, &mut msg);
+    if let Ok(resp) = nz_unary(app, send, authority, "/proto.NezhaService/ReportGeoIP", msg).await {
+        let cc = pb_text(&resp, 3);
+        if !cc.is_empty() {
+            app.log(&format!("geoip country={}", cc));
+        }
+    }
+}
+
+fn task_result(id: u64, typ: u64, delay: f32, data: &str, ok: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_uint(1, id, &mut out);
+    pb_uint(2, typ, &mut out);
+    pb_float(3, delay, &mut out);
+    pb_str(4, data, &mut out);
+    pb_bool(5, ok, &mut out);
+    out
+}
+async fn run_task(app: Arc<App>, task: HashMap<u64, Vec<PbVal>>) -> Option<Vec<u8>> {
+    // 官方 TaskType: 1 HTTPGet, 2 ICMPPing, 3 TCPPing, 4 Command, 7 ReportHostInfo,
+    // 10 Keepalive, 12 ReportConfig
+    let id = pb_num(&task, 1);
+    let typ = pb_num(&task, 2);
+    let data = pb_text(&task, 3);
+    let start = std::time::Instant::now();
+    match typ {
+        4 => {
+            if app.cfg.disable_command {
+                return Some(task_result(id, typ, 0.0, "command execution disabled", false));
+            }
+            let out = tokio::time::timeout(
+                Duration::from_secs(30),
+                tokio::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(&data)
+                    .output(),
+            )
+            .await;
+            match out {
+                Ok(Ok(o)) => {
+                    let mut s = String::from_utf8_lossy(&o.stdout).to_string();
+                    s.push_str(&String::from_utf8_lossy(&o.stderr));
+                    if s.len() > 1024 * 1024 {
+                        s.truncate(1024 * 1024);
+                    }
+                    Some(task_result(id, typ, 0.0, &s, o.status.success()))
+                }
+                _ => Some(task_result(id, typ, 0.0, "command timeout/error", false)),
+            }
+        }
+        3 => {
+            let m = data.rsplit_once(':');
+            match m {
+                Some((host, port_s)) => {
+                    let host = host.trim_matches(|c| c == '[' || c == ']');
+                    let port: u16 = port_s.parse().unwrap_or(0);
+                    match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect((host, port))).await {
+                        Ok(Ok(_)) => Some(task_result(
+                            id,
+                            typ,
+                            start.elapsed().as_millis() as f32,
+                            "",
+                            true,
+                        )),
+                        _ => Some(task_result(id, typ, 0.0, "timeout", false)),
+                    }
+                }
+                None => Some(task_result(id, typ, 0.0, "bad address", false)),
+            }
+        }
+        1 => {
+            let is_https = data.to_lowercase().starts_with("https:");
+            let status = if is_https {
+                https_get(&data, 65536).await.map(|(s, _, _)| s).unwrap_or(0)
+            } else if let Some((host, port, path)) = parse_url(&data) {
+                let port = if port == 443 { 80 } else { port };
+                match tcp_connect(&host, port).await {
+                    Ok(mut sock) => {
+                        let req = format!(
+                            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nezha-agent/rust\r\nConnection: close\r\n\r\n",
+                            path, host
+                        );
+                        let _ = sock.write_all(req.as_bytes()).await;
+                        let mut buf = [0u8; 1024];
+                        match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf)).await {
+                            Ok(Ok(n)) if n > 0 => String::from_utf8_lossy(&buf[..n])
+                                .split_whitespace()
+                                .nth(1)
+                                .and_then(|s| s.parse::<u16>().ok())
+                                .unwrap_or(0),
+                            _ => 0,
+                        }
+                    }
+                    Err(_) => 0,
+                }
+            } else {
+                0
+            };
+            Some(task_result(
+                id,
+                typ,
+                start.elapsed().as_millis() as f32,
+                "",
+                (200..400).contains(&status),
+            ))
+        }
+        2 => {
+            let host: String = data
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || ".-:".contains(*c))
+                .collect();
+            let out = tokio::time::timeout(
+                Duration::from_secs(6),
+                tokio::process::Command::new("ping")
+                    .args(["-c", "1", "-W", "3", &host])
+                    .output(),
+            )
+            .await;
+            match out {
+                Ok(Ok(o)) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout).to_string();
+                    let ms = stdout
+                        .split("time=")
+                        .nth(1)
+                        .and_then(|s| s.split_whitespace().next())
+                        .and_then(|s| s.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    Some(task_result(
+                        id,
+                        typ,
+                        ms,
+                        if o.status.success() { "" } else { "ping failed" },
+                        o.status.success(),
+                    ))
+                }
+                _ => Some(task_result(id, typ, 0.0, "ping failed", false)),
+            }
+        }
+        7 => None, // 重报 Host：由心跳周期覆盖，不回结果
+        10 => None,
+        12 => {
+            let cfg = format!(
+                "{{\"server\":\"{}\",\"uuid\":\"{}\",\"tls\":{},\"report_delay\":{},\"version\":\"9.9.9\"}}",
+                app.cfg.nz_server,
+                app.st.lock().unwrap().nezha_uuid,
+                app.cfg.nz_tls,
+                app.cfg.nz_delay
+            );
+            Some(task_result(id, typ, 0.0, &cfg, true))
+        }
+        _ => Some(task_result(id, typ, 0.0, "unsupported in rust agent", false)),
+    }
+}
+
+async fn nz_session(app: Arc<App>) -> Result<(), String> {
+    let authority = app
+        .cfg
+        .nz_server
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(if app.cfg.nz_tls { 443 } else { 80 })),
+        None => (authority.clone(), if app.cfg.nz_tls { 443 } else { 80 }),
+    };
+    // 建连：TLS 走 rustls ALPN h2；明文 h2c 直连
+    let mut send: H2Send;
+    let conn_task: tokio::task::JoinHandle<()>;
+    if app.cfg.nz_tls {
+        let stream = tls_connect(&host, port, &[b"h2"])
+            .await
+            .map_err(|e| format!("tls {}", e))?;
+        let (s, conn) = h2::client::handshake(stream)
+            .await
+            .map_err(|e| format!("h2 handshake {}", e))?;
+        send = s;
+        conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    } else {
+        let stream = tcp_connect(&host, port).await.map_err(|e| e.to_string())?;
+        let (s, conn) = h2::client::handshake(stream)
+            .await
+            .map_err(|e| format!("h2 handshake {}", e))?;
+        send = s;
+        conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+    }
+    let dead = Arc::new(AtomicBool::new(false));
+    let fail_notify = Arc::new(Notify::new());
+    let mut sub_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    // 首报 Host
+    nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message())
+        .await
+        .map_err(|e| format!("initial report failed: {}", e))?;
+    {
+        let mut st = app.st.lock().unwrap();
+        st.nezha_online = true;
+    }
+    app.log(&format!(
+        "online uuid={} ip={}",
+        app.st.lock().unwrap().nezha_uuid,
+        app.st.lock().unwrap().public_ip
+    ));
+    nz_report_geoip(&app, &mut send, &authority).await;
+
+    // 状态流
+    let (state_resp_fut, mut state_stream) = {
+        let mut sender = send.clone();
+        sender.ready().await.map_err(|e| e.to_string())?;
+        sender
+            .send_request(nz_request(&app, &authority, "/proto.NezhaService/ReportSystemState"), false)
+            .map_err(|e| e.to_string())?
+    };
+    {
+        let dead2 = dead.clone();
+        let notify2 = fail_notify.clone();
+        sub_tasks.push(tokio::spawn(async move {
+            let mut failed = false;
+            match state_resp_fut.await {
+                Ok(resp) => {
+                    let mut body = resp.into_body();
+                    loop {
+                        match body.data().await {
+                            Some(Ok(chunk)) => {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                            }
+                            Some(Err(_)) => {
+                                failed = true;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    if let Ok(Some(trailers)) = body.trailers().await {
+                        let status = trailers.get("grpc-status").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        if !status.is_empty() && status != "0" {
+                            failed = true;
+                        }
+                    }
+                }
+                Err(_) => failed = true,
+            }
+            let _ = failed;
+            dead2.store(true, Ordering::SeqCst);
+            notify2.notify_waiters();
+        }));
+    }
+    // 任务流
+    let (task_resp_fut, task_stream) = {
+        let mut sender = send.clone();
+        sender.ready().await.map_err(|e| e.to_string())?;
+        sender
+            .send_request(nz_request(&app, &authority, "/proto.NezhaService/RequestTask"), false)
+            .map_err(|e| e.to_string())?
+    };
+    let task_stream = Arc::new(Mutex::new(task_stream));
+    {
+        let app2 = app.clone();
+        let dead2 = dead.clone();
+        let notify2 = fail_notify.clone();
+        let task_stream2 = task_stream.clone();
+        sub_tasks.push(tokio::spawn(async move {
+            match task_resp_fut.await {
+                Ok(resp) => {
+                    let mut body = resp.into_body();
+                    let mut parser = GrpcParser::new();
+                    loop {
+                        match body.data().await {
+                            Some(Ok(chunk)) => {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                for m in parser.feed(&chunk) {
+                                    let app3 = app2.clone();
+                                    let ts = task_stream2.clone();
+                                    tokio::spawn(async move {
+                                        if let Some(result) = run_task(app3, pb_decode(&m)).await {
+                                            let mut guard = ts.lock().unwrap();
+                                            let _ = guard.send_data(grpc_frame(&result), false);
+                                        }
+                                    });
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            dead2.store(true, Ordering::SeqCst);
+            notify2.notify_waiters();
+        }));
+    }
+
+    let delay = app.cfg.nz_delay;
+    let mut state_tick = tokio::time::interval(Duration::from_secs(delay));
+    let mut hb_tick = tokio::time::interval(Duration::from_secs(45));
+    let mut info_tick = tokio::time::interval(Duration::from_secs(600));
+    let mut geo_tick = tokio::time::interval(Duration::from_secs(1800));
+    // 跳过 interval 首拍的立即触发（心跳/info/geo）
+    hb_tick.tick().await;
+    info_tick.tick().await;
+    geo_tick.tick().await;
+    let info_once = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(info_once);
+    let mut info_once_done = false;
+
+    let result: Result<(), String> = async {
+        loop {
+            if dead.load(Ordering::SeqCst) {
+                return Err("stream closed".into());
+            }
+            tokio::select! {
+                _ = fail_notify.notified() => {
+                    return Err("stream closed".into());
+                }
+                _ = state_tick.tick() => {
+                    state_stream
+                        .send_data(grpc_frame(&state_message()), false)
+                        .map_err(|e| format!("state write {}", e))?;
+                    app.st.lock().unwrap().nezha_online = true;
+                }
+                _ = hb_tick.tick() => {
+                    // 应用层心跳：h2 ping 只测 CF 边缘，必须等面板 trailers
+                    nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message())
+                        .await
+                        .map_err(|e| format!("heartbeat {}", e))?;
+                    app.st.lock().unwrap().nezha_online = true;
+                }
+                _ = info_tick.tick() => {
+                    let _ = nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message()).await;
+                }
+                _ = geo_tick.tick() => {
+                    nz_report_geoip(&app, &mut send, &authority).await;
+                }
+                _ = &mut info_once, if !info_once_done => {
+                    info_once_done = true;
+                    let _ = nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message()).await;
+                }
+            }
+        }
+    }
+    .await;
+
+    app.st.lock().unwrap().nezha_online = false;
+    for t in sub_tasks {
+        t.abort();
+    }
+    conn_task.abort();
+    result
+}
+
+async fn nezha_loop(app: Arc<App>) {
+    if app.cfg.nz_server.is_empty() || app.cfg.nz_secret.is_empty() {
+        app.log("missing NZ_SERVER/NZ_CLIENT_SECRET, agent idle");
+        return;
+    }
+    let uuid = resolve_nezha_uuid(&app).await;
+    app.st.lock().unwrap().nezha_uuid = uuid;
+    let mut reconnects: u32 = 0;
+    loop {
+        match nz_session(app.clone()).await {
+            Ok(()) => {}
+            Err(e) => {
+                app.log(&format!("disconnected: {}", e));
+            }
+        }
+        reconnects += 1;
+        let base = (3000.0 * 1.6f64.powi(reconnects.min(8) as i32)).min(60000.0);
+        let jitter = 0.7 + (rand_hex(2).parse::<u64>().unwrap_or(0) % 60) as f64 / 100.0;
+        tokio::time::sleep(Duration::from_millis((base * jitter) as u64)).await;
+    }
+}
+
+// ---------------- 代理会话（VLESS/Trojan WS，含 UDP） ----------------
+fn parse_addr(buf: &[u8], off: usize, trojan_style: bool) -> Option<(String, usize)> {
+    let typ = *buf.get(off)?;
+    if typ == 1 {
+        let b = buf.get(off + 1..off + 5)?;
+        return Some((format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]), off + 5));
+    }
+    if (typ == 2 && !trojan_style) || (typ == 3 && trojan_style) {
+        let len = *buf.get(off + 1)? as usize;
+        let b = buf.get(off + 2..off + 2 + len)?;
+        return Some((String::from_utf8_lossy(b).to_string(), off + 2 + len));
+    }
+    if (typ == 3 && !trojan_style) || (typ == 4 && trojan_style) {
+        let b = buf.get(off + 1..off + 17)?;
+        let parts: Vec<String> = (0..8)
+            .map(|i| format!("{:x}", u16::from_be_bytes([b[i * 2], b[i * 2 + 1]])))
+            .collect();
+        return Some((parts.join(":"), off + 17));
+    }
+    None
+}
+fn addr_bytes(host: &str, trojan_style: bool) -> Vec<u8> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok()) {
+        let mut out = vec![1u8];
+        out.extend(parts.iter().map(|p| p.parse::<u8>().unwrap()));
+        return out;
+    }
+    if host.contains(':') {
+        if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+            let mut out = vec![if trojan_style { 4 } else { 3 }];
+            out.extend_from_slice(&ip.octets());
+            return out;
+        }
+    }
+    let hb = host.as_bytes();
+    let mut out = vec![if trojan_style { 3 } else { 2 }, hb.len() as u8];
+    out.extend_from_slice(hb);
+    out
+}
+
+// WS 帧
+fn ws_frame(op: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut head = Vec::new();
+    head.push(0x80 | op);
+    if len < 126 {
+        head.push(len as u8);
+    } else if len < 65536 {
+        head.push(126);
+        head.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        head.push(127);
+        head.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    head.extend_from_slice(payload);
+    head
+}
+enum WsEvent {
+    Msg(Vec<u8>),
+    Ping(Vec<u8>),
+    Close,
+}
+struct WsParser {
+    buf: Vec<u8>,
+    frags: Vec<u8>,
+}
+impl WsParser {
+    fn new() -> Self {
+        WsParser { buf: Vec::new(), frags: Vec::new() }
+    }
+    fn feed(&mut self, chunk: &[u8]) -> Vec<WsEvent> {
+        self.buf.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        loop {
+            if self.buf.len() < 2 {
+                break;
+            }
+            let fin = self.buf[0] & 0x80 != 0;
+            let op = self.buf[0] & 0x0f;
+            let masked = self.buf[1] & 0x80 != 0;
+            let mut len = (self.buf[1] & 0x7f) as usize;
+            let mut off = 2usize;
+            if len == 126 {
+                if self.buf.len() < 4 {
+                    break;
+                }
+                len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                off = 4;
+            } else if len == 127 {
+                if self.buf.len() < 10 {
+                    break;
+                }
+                len = u64::from_be_bytes([
+                    self.buf[2], self.buf[3], self.buf[4], self.buf[5], self.buf[6], self.buf[7],
+                    self.buf[8], self.buf[9],
+                ]) as usize;
+                off = 10;
+            }
+            let mask = if masked {
+                if self.buf.len() < off + 4 {
+                    break;
+                }
+                let m = [self.buf[off], self.buf[off + 1], self.buf[off + 2], self.buf[off + 3]];
+                off += 4;
+                Some(m)
+            } else {
+                None
+            };
+            if self.buf.len() < off + len {
+                break;
+            }
+            let mut payload: Vec<u8> = self.buf[off..off + len].to_vec();
+            self.buf.drain(..off + len);
+            if let Some(m) = mask {
+                for i in 0..payload.len() {
+                    payload[i] ^= m[i & 3];
+                }
+            }
+            match op {
+                8 => {
+                    events.push(WsEvent::Close);
+                    return events;
+                }
+                9 => events.push(WsEvent::Ping(payload)),
+                10 => {}
+                0 => {
+                    self.frags.extend_from_slice(&payload);
+                    if fin {
+                        events.push(WsEvent::Msg(std::mem::take(&mut self.frags)));
+                    }
+                }
+                _ => {
+                    if !fin {
+                        self.frags = payload;
+                    } else {
+                        events.push(WsEvent::Msg(payload));
+                    }
+                }
+            }
+        }
+        events
+    }
+}
+
+enum SessionOut {
+    Tcp(tokio::sync::mpsc::Sender<Vec<u8>>),
+    Udp(Arc<UdpSocket>, String, u16, bool), // socket, dest host, dest port, is_vless
+}
+async fn proxy_ws_session(
+    app: Arc<App>,
+    kind: String,
+    mut read_half: tokio::net::tcp::OwnedReadHalf,
+    write_half: tokio::net::tcp::OwnedWriteHalf,
+    head: Vec<u8>,
+    early: Vec<u8>,
+) {
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let writer = tokio::spawn(async move {
+        let mut wh = write_half;
+        while let Some(frame) = out_rx.recv().await {
+            if wh.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = wh.shutdown().await;
+    });
+    let send = |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, payload: &[u8]| {
+        let _ = tx.try_send(ws_frame(2, payload));
+    };
+    let mut parser = WsParser::new();
+    let mut stage = 0u8; // 0 handshake, 2 tcp, 3 udp
+    let mut buf: Vec<u8> = Vec::new();
+    let mut out: Option<SessionOut> = None;
+    let mut udp_buf: Vec<u8> = Vec::new();
+    let uuid = app.st.lock().unwrap().uuid.clone();
+
+    // 处理一条完整 WS 消息；返回 false 表示关闭
+    macro_rules! handle_msg {
+        ($msg:expr) => {{
+            let msg: Vec<u8> = $msg;
+            let mut keep = true;
+            if stage == 0 {
+                buf.extend_from_slice(&msg);
+                if kind == "vless" {
+                    if buf.len() >= 18 {
+                        let ver = buf[0];
+                        let uuid_hex: String =
+                            buf[1..17].iter().map(|b| format!("{:02x}", b)).collect();
+                        if uuid_hex != uuid.replace('-', "") {
+                            keep = false;
+                        } else {
+                            let addon = buf[17] as usize;
+                            if buf.len() >= 18 + addon + 4 {
+                                let off = 18 + addon;
+                                let cmd = buf[off];
+                                let port = u16::from_be_bytes([buf[off + 1], buf[off + 2]]);
+                                if let Some((host, next)) = parse_addr(&buf, off + 3, false) {
+                                    if buf.len() >= next {
+                                        let rest = buf[next..].to_vec();
+                                        buf.clear();
+                                        if cmd == 1 {
+                                            stage = 2;
+                                            out = Some(start_tcp(&out_tx, host, port, rest, vec![ver, 0]));
+                                        } else if cmd == 2 {
+                                            stage = 3;
+                                            out = start_udp(&out_tx, host, port, true, vec![ver, 0]).await;
+                                            if out.is_none() {
+                                                keep = false;
+                                            } else if !rest.is_empty() {
+                                                udp_feed(&out, &mut udp_buf, &rest, true).await;
+                                            }
+                                        } else {
+                                            keep = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // trojan
+                    if buf.len() >= 58 {
+                        let pass = String::from_utf8_lossy(&buf[..56]).to_string();
+                        let expect = {
+                            let h = Sha224::digest(uuid.as_bytes());
+                            h.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+                        };
+                        if pass != expect {
+                            keep = false;
+                        } else if buf.len() >= 60 {
+                            let cmd = buf[58];
+                            if let Some((host, next)) = parse_addr(&buf, 59, true) {
+                                if buf.len() >= next + 4 {
+                                    let port = u16::from_be_bytes([buf[next], buf[next + 1]]);
+                                    let rest = buf[next + 4..].to_vec();
+                                    buf.clear();
+                                    if cmd == 1 {
+                                        stage = 2;
+                                        out = Some(start_tcp(&out_tx, host, port, rest, Vec::new()));
+                                    } else if cmd == 3 {
+                                        stage = 3;
+                                        out = start_udp(&out_tx, host, port, false, Vec::new()).await;
+                                        if out.is_none() {
+                                            keep = false;
+                                        } else if !rest.is_empty() {
+                                            udp_feed(&out, &mut udp_buf, &rest, false).await;
+                                        }
+                                    } else {
+                                        keep = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if stage == 2 {
+                if let Some(SessionOut::Tcp(tx)) = &out {
+                    if tx.send(msg).await.is_err() {
+                        keep = false;
+                    }
+                }
+            } else if stage == 3 {
+                udp_feed(&out, &mut udp_buf, &msg, kind == "vless").await;
+            }
+            keep
+        }};
+    }
+
+    if !early.is_empty() {
+        if !handle_msg!(early) {
+            drop(out_tx);
+            let _ = writer.await;
+            return;
+        }
+    }
+    let mut initial = head;
+    loop {
+        let events = if !initial.is_empty() {
+            let chunk = std::mem::take(&mut initial);
+            parser.feed(&chunk)
+        } else {
+            let mut tmp = [0u8; 16384];
+            match tokio::time::timeout(Duration::from_secs(300), read_half.read(&mut tmp)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => parser.feed(&tmp[..n]),
+                _ => break,
+            }
+        };
+        let mut closed = false;
+        for ev in events {
+            match ev {
+                WsEvent::Ping(p) => {
+                    let _ = out_tx.try_send(ws_frame(10, &p[..p.len().min(125)]));
+                }
+                WsEvent::Close => {
+                    closed = true;
+                    break;
+                }
+                WsEvent::Msg(m) => {
+                    if !handle_msg!(m) {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+        let _ = &send;
+    }
+    drop(out);
+    drop(out_tx);
+    let _ = writer.await;
+}
+fn start_tcp(
+    out_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    host: String,
+    port: u16,
+    rest: Vec<u8>,
+    reply_head: Vec<u8>,
+) -> SessionOut {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let out_tx = out_tx.clone();
+    tokio::spawn(async move {
+        match tcp_connect(&host, port).await {
+            Ok(sock) => {
+                let (mut rd, mut wr) = sock.into_split();
+                if !reply_head.is_empty() {
+                    let _ = out_tx.try_send(ws_frame(2, &reply_head));
+                }
+                if !rest.is_empty() {
+                    let _ = wr.write_all(&rest).await;
+                }
+                let out_tx2 = out_tx.clone();
+                let reader = tokio::spawn(async move {
+                    let mut tmp = [0u8; 16384];
+                    loop {
+                        match rd.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if out_tx2.send(ws_frame(2, &tmp[..n])).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                while let Some(data) = rx.recv().await {
+                    if wr.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                reader.abort();
+            }
+            Err(_) => {}
+        }
+    });
+    SessionOut::Tcp(tx)
+}
+async fn start_udp(
+    out_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    host: String,
+    port: u16,
+    is_vless: bool,
+    reply_head: Vec<u8>,
+) -> Option<SessionOut> {
+    let bind = if host.contains(':') { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = Arc::new(UdpSocket::bind(bind).await.ok()?);
+    if !reply_head.is_empty() {
+        let _ = out_tx.try_send(ws_frame(2, &reply_head));
+    }
+    let sock2 = sock.clone();
+    let out_tx = out_tx.clone();
+    tokio::spawn(async move {
+        let mut tmp = [0u8; 65535];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(120), sock2.recv_from(&mut tmp)).await {
+                Ok(Ok((n, rinfo))) => {
+                    let msg = &tmp[..n];
+                    let payload = if is_vless {
+                        let mut p = (n as u16).to_be_bytes().to_vec();
+                        p.extend_from_slice(msg);
+                        p
+                    } else {
+                        let mut p = addr_bytes(&rinfo.ip().to_string(), true);
+                        p.extend_from_slice(&rinfo.port().to_be_bytes());
+                        p.extend_from_slice(&(n as u16).to_be_bytes());
+                        p.extend_from_slice(b"\r\n");
+                        p.extend_from_slice(msg);
+                        p
+                    };
+                    if out_tx.send(ws_frame(2, &payload)).await.is_err() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+    Some(SessionOut::Udp(sock, host, port, is_vless))
+}
+async fn udp_feed(out: &Option<SessionOut>, buf: &mut Vec<u8>, payload: &[u8], is_vless: bool) {
+    buf.extend_from_slice(payload);
+    if let Some(SessionOut::Udp(sock, host, port, _)) = out {
+        if is_vless {
+            while buf.len() >= 2 {
+                let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+                if buf.len() < 2 + len {
+                    break;
+                }
+                let pkt: Vec<u8> = buf[2..2 + len].to_vec();
+                buf.drain(..2 + len);
+                let _ = sock.send_to(&pkt, (host.as_str(), *port)).await;
+            }
+        } else {
+            while buf.len() > 4 {
+                let a = match parse_addr(buf, 0, true) {
+                    Some(a) => a,
+                    None => break,
+                };
+                if buf.len() < a.1 + 4 {
+                    break;
+                }
+                let port = u16::from_be_bytes([buf[a.1], buf[a.1 + 1]]);
+                let len = u16::from_be_bytes([buf[a.1 + 2], buf[a.1 + 3]]) as usize;
+                if buf.len() < a.1 + 4 + 2 + len {
+                    break;
+                }
+                let pkt: Vec<u8> = buf[a.1 + 6..a.1 + 6 + len].to_vec();
+                buf.drain(..a.1 + 6 + len);
+                let _ = sock.send_to(&pkt, (a.0.as_str(), port)).await;
+            }
+        }
+    }
+}
+
+// ---------------- 临时隧道（Quick Tunnel） ----------------
+async fn ensure_cloudflared(app: &Arc<App>) -> Result<PathBuf, String> {
+    let bin = app.writable.join("cloudflared");
+    if bin.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(m) = std::fs::metadata(&bin) {
+                if m.permissions().mode() & 0o111 != 0 && m.len() > 1_000_000 {
+                    return Ok(bin);
+                }
+            }
+        }
+    }
+    let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "amd64" };
+    let url = format!(
+        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{}",
+        arch
+    );
+    app.log(&format!("下载隧道程序 架构={}", arch));
+    let (status, _, body) = https_get(&url, 80 * 1024 * 1024).await?;
+    if status != 200 || body.len() < 1_000_000 {
+        return Err(format!("cloudflared download HTTP {} size {}", status, body.len()));
+    }
+    let tmp = app.writable.join("cloudflared.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp, &bin).map_err(|e| e.to_string())?;
+    Ok(bin)
+}
+async fn start_tunnel(app: Arc<App>) -> Result<String, String> {
+    {
+        let st = app.st.lock().unwrap();
+        if !st.tunnel_url.is_empty() && st.tunnel_child.is_some() {
+            return Ok(st.tunnel_url.clone());
+        }
+        if st.tunnel_starting {
+            drop(st);
+            for _ in 0..180 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let st = app.st.lock().unwrap();
+                if !st.tunnel_url.is_empty() {
+                    return Ok(st.tunnel_url.clone());
+                }
+                if !st.tunnel_starting {
+                    break;
+                }
+            }
+            return Err("tunnel start timeout".into());
+        }
+    }
+    app.st.lock().unwrap().tunnel_starting = true;
+    let result = start_tunnel_inner(app.clone()).await;
+    app.st.lock().unwrap().tunnel_starting = false;
+    if let Err(e) = &result {
+        app.log(&format!("隧道启动失败 {}", e));
+    }
+    result
+}
+async fn start_tunnel_inner(app: Arc<App>) -> Result<String, String> {
+    let bin = ensure_cloudflared(&app).await?;
+    let mut child = tokio::process::Command::new(&bin)
+        .args([
+            "tunnel",
+            "--url",
+            &format!("http://127.0.0.1:{}", app.cfg.mux_port),
+            "--no-autoupdate",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+    fn scan_pipe<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+        mut pipe: R,
+        tx: tokio::sync::mpsc::Sender<String>,
+    ) {
+        tokio::spawn(async move {
+            let mut tmp = [0u8; 4096];
+            loop {
+                match pipe.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let txt = String::from_utf8_lossy(&tmp[..n]).to_string();
+                        for word in txt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.')) {
+                            if word.ends_with(".trycloudflare.com") && word.matches('-').count() >= 2 {
+                                let _ = tx.send(word.to_string()).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    scan_pipe(stdout, tx.clone());
+    scan_pipe(stderr, tx.clone());
+    drop(tx);
+    let url = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .map_err(|_| "tunnel start timeout".to_string())?
+        .ok_or_else(|| "tunnel exited".to_string())?;
+    {
+        let mut st = app.st.lock().unwrap();
+        st.tunnel_url = url.clone();
+        st.tunnel_child = Some(child);
+    }
+    app.log(&format!("隧道上线 https://{}", url));
+    write_access(&app);
+    // 监控退出
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let exited = {
+                let mut st = app2.st.lock().unwrap();
+                match st.tunnel_child.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(status)) => {
+                            st.tunnel_child = None;
+                            st.tunnel_url.clear();
+                            Some(status.code().unwrap_or(-1))
+                        }
+                        _ => None,
+                    },
+                    None => break,
+                }
+            };
+            if let Some(code) = exited {
+                app2.log(&format!("隧道已退出 代码={}", code));
+                write_access(&app2);
+                break;
+            }
+        }
+    });
+    Ok(url)
+}
+fn stop_tunnel(app: &App) {
+    let mut st = app.st.lock().unwrap();
+    if let Some(mut c) = st.tunnel_child.take() {
+        let _ = c.start_kill();
+    }
+    st.tunnel_url.clear();
+    st.tunnel_starting = false;
+}
+
+// ---------------- 节点链接 / 设置持久化 ----------------
+fn ws_path(app: &App) -> String {
+    format!("/api/v2/ws/{}", app.st.lock().unwrap().node_id)
+}
+fn tj_path(app: &App) -> String {
+    format!("/api/v2/tj/{}", app.st.lock().unwrap().node_id)
+}
+fn node_link(app: &App, host_header: Option<&str>, force_mode: Option<&str>) -> String {
+    let st = app.st.lock().unwrap();
+    let is_trojan = st.typ == "trojan";
+    let path_raw = if is_trojan {
+        format!("/api/v2/tj/{}?ed=2048", st.node_id)
+    } else {
+        format!("/api/v2/ws/{}?ed=2048", st.node_id)
+    };
+    let p = url_encode(&path_raw);
+    let mode = force_mode.unwrap_or(&st.mode).to_string();
+    let (host, is_domain) = if mode == "tunnel" && !st.tunnel_url.is_empty() {
+        (st.tunnel_url.clone(), true)
+    } else {
+        let mut hh = host_header
+            .map(|h| h.split(':').next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        if !hh.is_empty() && hh == st.tunnel_url {
+            hh.clear();
+        }
+        let host = if !app.cfg.public_host.is_empty() {
+            app.cfg.public_host.clone()
+        } else if !hh.is_empty() {
+            hh
+        } else if !st.public_ip.is_empty() {
+            st.public_ip.clone()
+        } else {
+            "127.0.0.1".into()
+        };
+        let is_domain = !app.cfg.public_host.is_empty() || host.chars().any(|c| c.is_ascii_alphabetic());
+        (host, is_domain)
+    };
+    let port = if is_domain { 443 } else { app.cfg.mux_port };
+    if is_trojan {
+        format!(
+            "trojan://{}@{}:{}?security={}&type=ws{}&path={}#cdnrust-trojan",
+            st.uuid,
+            host,
+            port,
+            if is_domain { "tls" } else { "none" },
+            if is_domain {
+                format!("&host={}&sni={}", host, host)
+            } else {
+                String::new()
+            },
+            p
+        )
+    } else {
+        format!(
+            "vless://{}@{}:{}?encryption=none&type=ws&security={}{}&path={}&fp=chrome&alpn=http%2F1.1#cdnrust-vless",
+            st.uuid,
+            host,
+            port,
+            if is_domain { "tls" } else { "none" },
+            if is_domain {
+                format!("&host={}&sni={}", host, host)
+            } else {
+                String::new()
+            },
+            p
+        )
+    }
+}
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{:02X}", b),
+        })
+        .collect()
+}
+fn save_settings(app: &App) {
+    let st = app.st.lock().unwrap();
+    let json = format!(
+        "{{\"type\":\"{}\",\"uuid\":\"{}\",\"publicHost\":\"{}\",\"mode\":\"{}\"}}",
+        st.typ, st.uuid, app.cfg.public_host, st.mode
+    );
+    let _ = std::fs::write(app.writable.join("settings.json"), json);
+}
+fn load_settings(app: &App) -> HashMap<String, String> {
+    let txt = std::fs::read_to_string(app.writable.join("settings.json")).unwrap_or_default();
+    parse_json_strings(&txt)
+}
+fn parse_json_strings(txt: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let bytes = txt.as_bytes();
+    let mut i = 0;
+    let read_str = |bytes: &[u8], mut i: usize| -> Option<(String, usize)> {
+        if bytes.get(i) != Some(&b'"') {
+            return None;
+        }
+        i += 1;
+        let mut s = String::new();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => return Some((s, i + 1)),
+                b'\\' if i + 1 < bytes.len() => {
+                    s.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                b => {
+                    // 按 UTF-8 收集
+                    let start = i;
+                    let mut end = i + 1;
+                    while end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+                        end += 1;
+                    }
+                    s.push_str(&String::from_utf8_lossy(&bytes[start..end]));
+                    i = end;
+                    let _ = b;
+                }
+            }
+        }
+        None
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some((key, next)) = read_str(bytes, i) {
+                let mut j = next;
+                while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b':') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    if let Some((val, next2)) = read_str(bytes, j) {
+                        out.insert(key, val);
+                        i = next2;
+                        continue;
+                    }
+                }
+                i = next;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+fn write_access(app: &App) {
+    let st = app.st.lock().unwrap();
+    let content = format!(
+        "panel: http://{}:{}/panel\nmode: {}\ntunnel: {}\nnode: {}\nnezha: {}\n",
+        if st.public_ip.is_empty() { "127.0.0.1" } else { &st.public_ip },
+        app.cfg.mux_port,
+        st.mode,
+        if st.tunnel_url.is_empty() {
+            String::new()
+        } else {
+            format!("https://{}", st.tunnel_url)
+        },
+        if st.running { node_link(app, None, None) } else { String::new() },
+        if st.nezha_online { "online" } else { "offline" }
+    );
+    drop(st);
+    let _ = std::fs::write(app.writable.join("access.info"), content);
+}
+
+// ---------------- 面板 ----------------
+fn panel_token(app: &App) -> String {
+    hmac_sha256_hex(&app.cfg.panel_password, "cdnrust-panel")[..32].to_string()
+}
+fn sub_token(app: &App) -> String {
+    let uuid = app.st.lock().unwrap().uuid.clone();
+    hmac_sha256_hex(&app.cfg.panel_password, &format!("sub:{}", uuid))[..24].to_string()
+}
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+const PANEL_HTML: &str = r#"<!doctype html><html lang=zh translate=no><head><meta charset=utf-8><meta name=google content=notranslate><meta name=viewport content='width=device-width,initial-scale=1'><title>代理面板</title><style>body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}.card{max-width:640px;margin:40px auto;background:#141a26;border:1px solid #232c3d;border-radius:14px;padding:24px}input,select,button{width:100%;box-sizing:border-box;margin:8px 0;padding:11px;border-radius:9px;border:1px solid #2b3650;background:#0f1420;color:#e6e6e6}button{background:linear-gradient(180deg,#2f6bf0,#1d4ed8);border:0;cursor:pointer;color:#fff;font-size:15px;box-shadow:0 4px 0 #173a8a,0 6px 14px rgba(0,0,0,.45);transition:all .08s ease}button:hover{filter:brightness(1.12)}button:active{transform:translateY(3px);box-shadow:0 1px 0 #173a8a,inset 0 3px 8px rgba(0,0,0,.55)}button.stop{background:linear-gradient(180deg,#4b5563,#374151);box-shadow:0 4px 0 #1f2937,0 6px 14px rgba(0,0,0,.45)}button.stop:active{box-shadow:0 1px 0 #1f2937,inset 0 3px 8px rgba(0,0,0,.55)}textarea{width:100%;height:90px;background:#0f1420;color:#9fd3a8;border:1px solid #2b3650;border-radius:9px;padding:10px;box-sizing:border-box}.badge{display:inline-block;padding:2px 10px;border-radius:99px;background:#14532d;color:#bbf7d0;font-size:13px}.badge.off{background:#450a0a;color:#fecaca}small{color:#8b93a7;word-break:break-all}</style></head><body><div class=card><h2>代理面板 <span id=badge class='badge off'>未登录</span> <span id=nzbadge class='badge off'>哪吒离线</span></h2><div id=loginBox><input id=pw type=password placeholder=面板密码 onkeydown="if(event.key==='Enter')login()"><button onclick=login()>登录</button></div><div id=mainBox style=display:none><p><small id=info></small></p><select id=type><option value=vless>VLESS-WS</option><option value=trojan>Trojan-WS</option></select><select id=mode><option value=direct>直连模式</option><option value=tunnel>临时隧道模式</option></select><button onclick=deploy()>部署 / 刷新节点</button><button class=stop onclick=stopNode()>停止节点</button><p><small>最近日志</small></p><textarea id=logs readonly style="height:120px"></textarea><p><small>节点链接（当前模式）</small></p><textarea id=link readonly></textarea><p><small id=sub></small></p></div></div><script>async function j(u,o){const r=await fetch(u,o);return r.json()}async function login(){const btn=event&&event.target;if(btn){btn.disabled=true;btn.textContent='登录中...'}try{const r=await j('/api/panel/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});if(r.ok){document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent='加载中';show()}else alert('密码错误')}catch(e){alert('登录失败: '+e.message)}finally{if(btn){btn.disabled=false;btn.textContent='登录'}}}async function show(){const s=await j('/api/panel/status');if(!s.authed){document.getElementById('badge').textContent='未登录';document.getElementById('badge').className='badge off';return}document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent=s.running?'节点运行中':'节点已停止';document.getElementById('badge').className='badge'+(s.running?'':' off');document.getElementById('nzbadge').textContent=s.nezhaOnline?'哪吒在线':'哪吒离线';document.getElementById('nzbadge').className='badge'+(s.nezhaOnline?'':' off');document.getElementById('info').textContent='UUID: '+s.uuid+' · 协议: '+s.type+' · 模式: '+(s.mode==='tunnel'?'临时隧道':'直连')+(s.tunnelUrl?' · 隧道: https://'+s.tunnelUrl:'');document.getElementById('type').value=s.type;document.getElementById('mode').value=s.mode;document.getElementById('link').value=s.link||'';document.getElementById('logs').value=(s.logs||[]).join('\n');var lg=document.getElementById('logs');lg.scrollTop=lg.scrollHeight;document.getElementById('sub').textContent='订阅链接: '+location.origin+'/api/panel/subscription?token='+s.subToken}async function deploy(){document.getElementById('logs').value+='\n部署请求已发送，等待结果...';await j('/api/panel/deploy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:document.getElementById('type').value,mode:document.getElementById('mode').value})});show();setTimeout(show,3000)}async function stopNode(){await j('/api/panel/stop',{method:'POST'});show()}show();setInterval(show,5000);</script></body></html>"#;
+
+struct HttpReq {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+    head_raw: Vec<u8>,
+    rest: Vec<u8>,
+}
+async fn read_http_head(sock: &mut TcpStream) -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            let head = buf[..pos + 4].to_vec();
+            let rest = buf[pos + 4..].to_vec();
+            return Some((head, rest));
+        }
+        if buf.len() > 65536 {
+            return None;
+        }
+        match tokio::time::timeout(Duration::from_secs(30), sock.read(&mut tmp)).await {
+            Ok(Ok(0)) => return None,
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+            _ => return None,
+        }
+    }
+}
+fn parse_http(head: &[u8], rest: Vec<u8>) -> Option<HttpReq> {
+    let text = String::from_utf8_lossy(head).to_string();
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => {
+            let mut map = HashMap::new();
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    map.insert(k.to_string(), v.to_string());
+                }
+            }
+            (p.to_string(), map)
+        }
+        None => (target, HashMap::new()),
+    };
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+        }
+    }
+    Some(HttpReq {
+        method,
+        path,
+        query,
+        headers,
+        body: Vec::new(),
+        head_raw: head.to_vec(),
+        rest,
+    })
+}
+async fn read_body(sock: &mut TcpStream, req: &mut HttpReq) {
+    let len: usize = req
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+        .min(65536);
+    let mut body = std::mem::take(&mut req.rest);
+    let mut tmp = [0u8; 8192];
+    while body.len() < len {
+        match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut tmp)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => body.extend_from_slice(&tmp[..n]),
+            _ => break,
+        }
+    }
+    body.truncate(len);
+    req.body = body;
+}
+async fn send_resp(sock: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra: &[(&str, String)]) {
+    let reason = match code {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        502 => "Bad Gateway",
+        _ => "OK",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        code,
+        reason,
+        ctype,
+        body.len()
+    );
+    for (k, v) in extra {
+        head.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    head.push_str("\r\n");
+    let _ = sock.write_all(head.as_bytes()).await;
+    let _ = sock.write_all(body).await;
+    let _ = sock.shutdown().await;
+}
+fn is_authed(app: &App, req: &HttpReq) -> bool {
+    req.headers
+        .get("cookie")
+        .map(|c| c.contains(&format!("nzpanel={}", panel_token(app))))
+        .unwrap_or(false)
+}
+async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
+    if req.path == "/panel" {
+        send_resp(&mut sock, 200, "text/html; charset=utf-8", PANEL_HTML.as_bytes(), &[]).await;
+        return;
+    }
+    if req.path == "/api/panel/login" && req.method == "POST" {
+        read_body(&mut sock, &mut req).await;
+        let fields = parse_json_strings(&String::from_utf8_lossy(&req.body));
+        if fields.get("password").map(|p| p == &app.cfg.panel_password).unwrap_or(false) {
+            let cookie = format!("nzpanel={}; Path=/; HttpOnly; Max-Age=86400", panel_token(&app));
+            send_resp(&mut sock, 200, "application/json", b"{\"ok\":true}", &[("Set-Cookie", cookie)]).await;
+        } else {
+            send_resp(&mut sock, 401, "application/json", b"{\"ok\":false}", &[]).await;
+        }
+        return;
+    }
+    if req.path == "/api/panel/subscription" {
+        if !is_authed(&app, &req) && req.query.get("token") != Some(&sub_token(&app)) {
+            send_resp(&mut sock, 401, "application/json", b"{\"ok\":false}", &[]).await;
+            return;
+        }
+        // 订阅只含当前模式链接（模式互斥）
+        let host = req.headers.get("host").cloned();
+        let lines = if app.st.lock().unwrap().running {
+            node_link(&app, host.as_deref(), None)
+        } else {
+            String::new()
+        };
+        let body = B64.encode(if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines)
+        });
+        send_resp(&mut sock, 200, "text/plain; charset=utf-8", body.as_bytes(), &[]).await;
+        return;
+    }
+    if !is_authed(&app, &req) {
+        send_resp(&mut sock, 401, "application/json", b"{\"authed\":false}", &[]).await;
+        return;
+    }
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/panel/status") => {
+            let host = req.headers.get("host").cloned();
+            let (running, typ, uuid, nz_online, mode, tunnel_url, logs) = {
+                let st = app.st.lock().unwrap();
+                (
+                    st.running,
+                    st.typ.clone(),
+                    st.uuid.clone(),
+                    st.nezha_online,
+                    st.mode.clone(),
+                    st.tunnel_url.clone(),
+                    st.logs.iter().rev().take(20).rev().cloned().collect::<Vec<_>>(),
+                )
+            };
+            let link = if running {
+                node_link(&app, host.as_deref(), None)
+            } else {
+                String::new()
+            };
+            let logs_json: Vec<String> = logs.iter().map(|l| format!("\"{}\"", json_escape(l))).collect();
+            let body = format!(
+                "{{\"authed\":true,\"running\":{},\"type\":\"{}\",\"uuid\":\"{}\",\"nezhaOnline\":{},\"mode\":\"{}\",\"tunnelUrl\":\"{}\",\"link\":\"{}\",\"subToken\":\"{}\",\"logs\":[{}]}}",
+                running,
+                typ,
+                uuid,
+                nz_online,
+                mode,
+                tunnel_url,
+                json_escape(&link),
+                sub_token(&app),
+                logs_json.join(",")
+            );
+            send_resp(&mut sock, 200, "application/json; charset=utf-8", body.as_bytes(), &[]).await;
+        }
+        ("POST", "/api/panel/deploy") => {
+            read_body(&mut sock, &mut req).await;
+            let fields = parse_json_strings(&String::from_utf8_lossy(&req.body));
+            {
+                let mut st = app.st.lock().unwrap();
+                if let Some(t) = fields.get("type") {
+                    if t == "trojan" || t == "vless" {
+                        st.typ = t.clone();
+                    }
+                }
+                if let Some(m) = fields.get("mode") {
+                    if m == "tunnel" || m == "direct" {
+                        st.mode = m.clone();
+                    }
+                }
+                st.running = true;
+            }
+            save_settings(&app);
+            let mode = app.st.lock().unwrap().mode.clone();
+            let typ = app.st.lock().unwrap().typ.clone();
+            app.log(&format!(
+                "节点部署完成 协议={} 模式={}",
+                typ,
+                if mode == "tunnel" { "临时隧道" } else { "直连" }
+            ));
+            let mut ok = true;
+            let mut err = String::new();
+            if mode == "tunnel" {
+                if let Err(e) = start_tunnel(app.clone()).await {
+                    ok = false;
+                    err = e;
+                }
+            } else {
+                stop_tunnel(&app);
+            }
+            write_access(&app);
+            let host = req.headers.get("host").cloned();
+            let body = format!(
+                "{{\"ok\":{},\"error\":\"{}\",\"tunnelUrl\":\"{}\",\"link\":\"{}\"}}",
+                ok,
+                json_escape(&err),
+                app.st.lock().unwrap().tunnel_url,
+                json_escape(&node_link(&app, host.as_deref(), None))
+            );
+            send_resp(&mut sock, 200, "application/json; charset=utf-8", body.as_bytes(), &[]).await;
+        }
+        ("POST", "/api/panel/stop") => {
+            read_body(&mut sock, &mut req).await;
+            app.st.lock().unwrap().running = false;
+            stop_tunnel(&app);
+            write_access(&app);
+            app.log("节点已停止（哪吒保留）");
+            send_resp(&mut sock, 200, "application/json", b"{\"ok\":true}", &[]).await;
+        }
+        _ => {
+            send_resp(&mut sock, 404, "application/json", b"{\"ok\":false}", &[]).await;
+        }
+    }
+}
+
+// ---------------- 单端口分流 ----------------
+async fn handle_conn(app: Arc<App>, mut sock: TcpStream) {
+    let (head, rest) = match read_http_head(&mut sock).await {
+        Some(v) => v,
+        None => return,
+    };
+    let req = match parse_http(&head, rest) {
+        Some(r) => r,
+        None => return,
+    };
+    let is_upgrade = req
+        .headers
+        .get("upgrade")
+        .map(|v| v.to_lowercase().contains("websocket"))
+        .unwrap_or(false);
+    if is_upgrade {
+        let kind = if req.path == ws_path(&app) {
+            Some("vless")
+        } else if req.path == tj_path(&app) {
+            Some("trojan")
+        } else {
+            None
+        };
+        let running = app.st.lock().unwrap().running;
+        if kind.is_none() || !running {
+            return;
+        }
+        let key = match req.headers.get("sec-websocket-key") {
+            Some(k) => k.clone(),
+            None => return,
+        };
+        let accept = {
+            let mut h = Sha1::new();
+            h.update(key.as_bytes());
+            h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            B64.encode(h.finalize())
+        };
+        let proto = req.headers.get("sec-websocket-protocol").cloned();
+        let mut lines = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n",
+            accept
+        );
+        if let Some(p) = &proto {
+            lines.push_str(&format!("Sec-WebSocket-Protocol: {}\r\n", p));
+        }
+        lines.push_str("\r\n");
+        if sock.write_all(lines.as_bytes()).await.is_err() {
+            return;
+        }
+        let early = proto
+            .map(|p| {
+                let norm = p.replace('-', "+").replace('_', "/");
+                let mut padded = norm.clone();
+                while padded.len() % 4 != 0 {
+                    padded.push('=');
+                }
+                B64.decode(padded).unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let (rd, wr) = sock.into_split();
+        proxy_ws_session(app, kind.unwrap().to_string(), rd, wr, req.rest, early).await;
+        return;
+    }
+    if req.path == "/panel" || req.path.starts_with("/api/panel/") {
+        handle_panel(app, sock, req).await;
+        return;
+    }
+    // 转发 index 内部端口
+    match TcpStream::connect(("127.0.0.1", app.cfg.diary_port)).await {
+        Ok(mut upstream) => {
+            if upstream.write_all(&req.head_raw).await.is_err() {
+                return;
+            }
+            if !req.rest.is_empty() && upstream.write_all(&req.rest).await.is_err() {
+                return;
+            }
+            let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
+        }
+        Err(_) => {
+            send_resp(&mut sock, 502, "text/plain; charset=utf-8", b"Bad Gateway", &[]).await;
+        }
+    }
+}
+async fn mux_server(app: Arc<App>) {
+    let listener = match TcpListener::bind(("0.0.0.0", app.cfg.mux_port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            app.log(&format!("端口分流错误 {}", e));
+            return;
+        }
+    };
+    app.log(&format!(
+        "端口分流监听中 端口={} 日记端口={} 节点={}",
+        app.cfg.mux_port,
+        app.cfg.diary_port,
+        if app.st.lock().unwrap().running { "开" } else { "关" }
+    ));
+    write_access(&app);
+    loop {
+        match listener.accept().await {
+            Ok((sock, _)) => {
+                let app2 = app.clone();
+                tokio::spawn(async move {
+                    handle_conn(app2, sock).await;
+                });
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+// ---------------- 面板哨兵 ----------------
+fn is_private_ipv4(ip: &str) -> bool {
+    if ip.contains(':') {
+        return false;
+    }
+    let o: Vec<u64> = ip.split('.').filter_map(|s| s.parse().ok()).collect();
+    if o.len() != 4 {
+        return true;
+    }
+    o[0] == 10 || o[0] == 127 || o[0] == 0 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+}
+async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
+    let mut host = app.st.lock().unwrap().public_ip.clone();
+    if host.is_empty() || is_private_ipv4(&host) {
+        let ip = fetch_public_ip().await;
+        if !ip.is_empty() {
+            app.st.lock().unwrap().public_ip = ip.clone();
+            host = ip;
+        }
+    }
+    let (target, view) = if !host.is_empty() && !is_private_ipv4(&host) {
+        (host, "外网")
+    } else {
+        ("127.0.0.1".to_string(), "本地")
+    };
+    let port = app.cfg.mux_port;
+    let fut = async {
+        let mut sock = TcpStream::connect((target.as_str(), port)).await?;
+        let req = format!(
+            "GET /panel HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+            target, port
+        );
+        sock.write_all(req.as_bytes()).await?;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match sock.read(&mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() > 8192 {
+                        break;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    };
+    match tokio::time::timeout(Duration::from_secs(6), fut).await {
+        Ok(Ok(buf)) => {
+            let text = String::from_utf8_lossy(&buf);
+            let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
+            if status_ok && text.contains("代理面板") {
+                (true, String::new())
+            } else {
+                let code = text.split_whitespace().nth(1).unwrap_or("?");
+                (
+                    false,
+                    format!(
+                        "{}HTTP {}@{}:{}{}",
+                        view,
+                        code,
+                        target,
+                        port,
+                        if text.contains("Bad Gateway") { " (Bad Gateway)" } else { "" }
+                    ),
+                )
+            }
+        }
+        Ok(Err(e)) => (false, format!("{}连接失败({}:{}): {}", view, target, port, e)),
+        Err(_) => (false, format!("{}连接超时({}:{})", view, target, port)),
+    }
+}
+fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
+    let dir = Path::new("node_modules/.cache");
+    let _ = std::fs::create_dir_all(dir);
+    let st = app.st.lock().unwrap();
+    let mut lines = vec![
+        format!("===== {} =====", stage),
+        format!("time: {}", iso_now()),
+        format!("ok: {}", ok),
+        format!("panelCheck: {}", detail),
+        format!(
+            "panel: http://{}:{}/panel",
+            if st.public_ip.is_empty() { "127.0.0.1" } else { &st.public_ip },
+            app.cfg.mux_port
+        ),
+    ];
+    if !st.tunnel_url.is_empty() {
+        lines.push(format!("tunnel: https://{}", st.tunnel_url));
+    }
+    if st.running {
+        lines.push(format!("node: {}", node_link(app, None, None)));
+    }
+    if !st.tunnel_url.is_empty() {
+        lines.push(format!(
+            "订阅链接: https://{}/api/panel/subscription",
+            st.tunnel_url
+        ));
+    } else if !st.public_ip.is_empty() {
+        lines.push(format!(
+            "订阅链接: http://{}:{}/api/panel/subscription",
+            st.public_ip, app.cfg.mux_port
+        ));
+    }
+    drop(st);
+    let _ = std::fs::write(dir.join("argo-sub.info"), lines.join("\n") + "\n");
+}
+async fn sentinel_deploy(app: Arc<App>, detail: &str) {
+    {
+        let mut st = app.st.lock().unwrap();
+        st.running = true;
+        st.mode = "tunnel".into();
+    }
+    save_settings(&app);
+    write_argo_doc(&app, "panel-down-deploy-start", false, detail);
+    match start_tunnel(app.clone()).await {
+        Ok(url) => {
+            app.log(&format!("哨兵已自动部署临时隧道节点: {}", url));
+            write_argo_doc(&app, "panel-down-auto-deploy", true, detail);
+        }
+        Err(e) => {
+            app.log(&format!("哨兵自动部署失败 {}", e));
+            write_argo_doc(&app, "panel-down-auto-deploy", false, &format!("{} error: {}", detail, e));
+        }
+    }
+    write_access(&app);
+}
+async fn sentinel_loop(app: Arc<App>) {
+    if !app.cfg.sentinel {
+        return;
+    }
+    // 启动后 4 分钟内工作：20 秒首检，之后每 60 秒
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let stop_at = std::time::Instant::now() + Duration::from_secs(220);
+    let mut fail_streak = 0u32;
+    let mut last_ok = true;
+    let mut last_deploy: Option<std::time::Instant> = None;
+    loop {
+        // argo-auto.flag 触发文件
+        if Path::new("node_modules/.cache/argo-auto.flag").exists()
+            && !app.st.lock().unwrap().running
+        {
+            app.log("检测到 argo-auto.flag，自动部署临时隧道节点");
+            sentinel_deploy(app.clone(), "argo-auto.flag").await;
+            last_deploy = Some(std::time::Instant::now());
+        }
+        let (ok, detail) = check_panel_alive(&app).await;
+        if ok {
+            if !last_ok {
+                app.log("外网已能访问面板，哨兵待命");
+                write_argo_doc(&app, "panel-recovered", true, "外网可达");
+            }
+            last_ok = true;
+            fail_streak = 0;
+        } else {
+            last_ok = false;
+            fail_streak += 1;
+            if fail_streak < 2 {
+                app.log(&format!(
+                    "外网访问不了面板({})，下一轮再确认，确认后立即部署",
+                    detail
+                ));
+                write_argo_doc(&app, "panel-down-probe", false, &detail);
+            } else {
+                let cooled = last_deploy
+                    .map(|t| t.elapsed() >= Duration::from_secs(600))
+                    .unwrap_or(true);
+                if cooled {
+                    last_deploy = Some(std::time::Instant::now());
+                    app.log(&format!(
+                        "外网连续访问不了面板({})，自动部署临时隧道节点",
+                        detail
+                    ));
+                    sentinel_deploy(app.clone(), &detail).await;
+                }
+            }
+        }
+        if std::time::Instant::now() >= stop_at {
+            app.log("哨兵已运行满 4 分钟，自动关闭，不再检测与自动部署");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+// ---------------- 启动 ----------------
+static PRINTED_BLOG: AtomicBool = AtomicBool::new(false);
+static STARTED: AtomicU64 = AtomicU64::new(0);
+#[tokio::main]
+async fn main() {
+    STARTED.store(
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        Ordering::SeqCst,
+    );
+    let cfg = Cfg::load();
+    let writable = writable_dir();
+    let app = Arc::new(App {
+        cfg,
+        st: Mutex::new(State {
+            running: false,
+            typ: "vless".into(),
+            mode: "direct".into(),
+            tunnel_url: String::new(),
+            tunnel_child: None,
+            tunnel_starting: false,
+            uuid: String::new(),
+            node_id: String::new(),
+            public_ip: String::new(),
+            nezha_online: false,
+            nezha_uuid: String::new(),
+            logs: Vec::new(),
+        }),
+        writable,
+    });
+    let saved = load_settings(&app);
+    {
+        let mut st = app.st.lock().unwrap();
+        if let Some(t) = saved.get("type") {
+            if t == "trojan" || t == "vless" {
+                st.typ = t.clone();
+            }
+        }
+        if let Some(m) = saved.get("mode") {
+            if m == "tunnel" || m == "direct" {
+                st.mode = m.clone();
+            }
+        }
+    }
+    // 先定哪吒 UUID 再派生代理 UUID，保证重启不变
+    let nz_uuid = if app.cfg.nz_server.is_empty() || app.cfg.nz_secret.is_empty() {
+        String::new()
+    } else {
+        resolve_nezha_uuid(&app).await
+    };
+    {
+        let mut st = app.st.lock().unwrap();
+        st.nezha_uuid = nz_uuid.clone();
+        st.uuid = std::env::var("PROXY_UUID")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| saved.get("uuid").cloned().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| {
+                uuid_from_seed(&format!(
+                    "proxy:{}",
+                    if nz_uuid.is_empty() { "default" } else { &nz_uuid }
+                ))
+            });
+        st.node_id = sha256_hex(&format!("cdnrust:{}", st.uuid))[..16].to_string();
+        st.running = app.cfg.proxy_on;
+    }
+    if app.st.lock().unwrap().public_ip.is_empty() {
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            let ip = fetch_public_ip().await;
+            if !ip.is_empty() {
+                app2.st.lock().unwrap().public_ip = ip;
+                write_access(&app2);
+            }
+        });
+    }
+    save_settings(&app);
+    // 控制台静默，只打印一行 Blog address
+    if !PRINTED_BLOG.swap(true, Ordering::SeqCst) {
+        let host = if !app.cfg.public_host.is_empty() {
+            app.cfg.public_host.clone()
+        } else {
+            let ip = app.st.lock().unwrap().public_ip.clone();
+            if ip.is_empty() { "127.0.0.1".into() } else { ip }
+        };
+        println!("Blog address: http://{}:{}/", host, app.cfg.mux_port);
+    }
+    let app_nz = app.clone();
+    tokio::spawn(async move {
+        // nezha_loop 内部会再 resolve 一次 UUID（env/IP 同算法，结果一致）
+        nezha_loop(app_nz).await;
+    });
+    let app_sentinel = app.clone();
+    tokio::spawn(async move {
+        sentinel_loop(app_sentinel).await;
+    });
+    if app.st.lock().unwrap().running && app.st.lock().unwrap().mode == "tunnel" {
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            if let Err(e) = start_tunnel(app2.clone()).await {
+                app2.log(&format!("隧道自动启动失败 {}", e));
+            }
+        });
+    }
+    mux_server(app).await;
+}

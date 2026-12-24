@@ -1473,7 +1473,7 @@ async fn proxy_ws_session(
                                         buf.clear();
                                         if cmd == 1 {
                                             stage = 2;
-                                            out = Some(start_tcp(&out_tx, host, port, rest, vec![ver, 0]));
+                                            out = Some(start_tcp(&app, &out_tx, host, port, rest, vec![ver, 0]));
                                         } else if cmd == 2 {
                                             stage = 3;
                                             out = start_udp(&out_tx, host, port, true, vec![ver, 0]).await;
@@ -1509,7 +1509,7 @@ async fn proxy_ws_session(
                                     buf.clear();
                                     if cmd == 1 {
                                         stage = 2;
-                                        out = Some(start_tcp(&out_tx, host, port, rest, Vec::new()));
+                                        out = Some(start_tcp(&app, &out_tx, host, port, rest, Vec::new()));
                                     } else if cmd == 3 {
                                         stage = 3;
                                         out = start_udp(&out_tx, host, port, false, Vec::new()).await;
@@ -1587,6 +1587,7 @@ async fn proxy_ws_session(
     let _ = writer.await;
 }
 fn start_tcp(
+    app: &Arc<App>,
     out_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     host: String,
     port: u16,
@@ -1595,6 +1596,7 @@ fn start_tcp(
 ) -> SessionOut {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let out_tx = out_tx.clone();
+    let app = app.clone();
     tokio::spawn(async move {
         match tcp_connect(&host, port).await {
             Ok(sock) => {
@@ -1626,7 +1628,9 @@ fn start_tcp(
                 }
                 reader.abort();
             }
-            Err(_) => {}
+            Err(e) => {
+                app.log(&format!("代理出站失败 {}:{} {}", host, port, e));
+            }
         }
     });
     SessionOut::Tcp(tx)

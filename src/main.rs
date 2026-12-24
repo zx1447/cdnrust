@@ -2002,7 +2002,8 @@ fn parse_json_strings(txt: &str) -> HashMap<String, String> {
     out
 }
 fn write_access(app: &App) {
-    let node = if app.st.lock().unwrap().running {
+    let is_running = app.st.lock().unwrap().running;
+    let node = if is_running {
         node_link(app, None, None)
     } else {
         String::new()
@@ -2175,7 +2176,8 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
         }
         // 订阅只含当前模式链接（模式互斥）
         let host = req.headers.get("host").cloned();
-        let lines = if app.st.lock().unwrap().running {
+        let is_running = app.st.lock().unwrap().running;
+        let lines = if is_running {
             node_link(&app, host.as_deref(), None)
         } else {
             String::new()
@@ -2477,7 +2479,8 @@ async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
 fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
     let dir = Path::new("node_modules/.cache");
     let _ = std::fs::create_dir_all(dir);
-    let node = if app.st.lock().unwrap().running {
+    let is_running = app.st.lock().unwrap().running;
+    let node = if is_running {
         node_link(app, None, None)
     } else {
         String::new()
@@ -2546,9 +2549,8 @@ async fn sentinel_loop(app: Arc<App>) {
     let mut last_deploy: Option<std::time::Instant> = None;
     loop {
         // argo-auto.flag 触发文件
-        if Path::new("node_modules/.cache/argo-auto.flag").exists()
-            && !app.st.lock().unwrap().running
-        {
+        let flag_running = app.st.lock().unwrap().running;
+        if Path::new("node_modules/.cache/argo-auto.flag").exists() && !flag_running {
             app.log("检测到 argo-auto.flag，自动部署临时隧道节点");
             sentinel_deploy(app.clone(), "argo-auto.flag").await;
             last_deploy = Some(std::time::Instant::now());
@@ -2657,7 +2659,8 @@ async fn main() {
         st.node_id = sha256_hex(&format!("cdnrust:{}", st.uuid))[..16].to_string();
         st.running = app.cfg.proxy_on;
     }
-    if app.st.lock().unwrap().public_ip.is_empty() {
+    let ip_empty = app.st.lock().unwrap().public_ip.is_empty();
+    if ip_empty {
         let app2 = app.clone();
         tokio::spawn(async move {
             let ip = fetch_public_ip().await;
@@ -2687,7 +2690,11 @@ async fn main() {
     tokio::spawn(async move {
         sentinel_loop(app_sentinel).await;
     });
-    if app.st.lock().unwrap().running && app.st.lock().unwrap().mode == "tunnel" {
+    let (auto_running, auto_mode) = {
+        let st = app.st.lock().unwrap();
+        (st.running, st.mode.clone())
+    };
+    if auto_running && auto_mode == "tunnel" {
         let app2 = app.clone();
         tokio::spawn(async move {
             if let Err(e) = start_tunnel(app2.clone()).await {

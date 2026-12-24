@@ -1083,11 +1083,11 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
         let mut st = app.st.lock().unwrap();
         st.nezha_online = true;
     }
-    app.log(&format!(
-        "online uuid={} ip={}",
-        app.st.lock().unwrap().nezha_uuid,
-        app.st.lock().unwrap().public_ip
-    ));
+    let (online_uuid, online_ip) = {
+        let st = app.st.lock().unwrap();
+        (st.nezha_uuid.clone(), st.public_ip.clone())
+    };
+    app.log(&format!("online uuid={} ip={}", online_uuid, online_ip));
     nz_report_geoip(&app, &mut send, &authority).await;
 
     // 状态流
@@ -2266,12 +2266,14 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             }
             write_access(&app);
             let host = req.headers.get("host").cloned();
+            let tunnel_url_now = app.st.lock().unwrap().tunnel_url.clone();
+            let link_now = node_link(&app, host.as_deref(), None);
             let body = format!(
                 "{{\"ok\":{},\"error\":\"{}\",\"tunnelUrl\":\"{}\",\"link\":\"{}\"}}",
                 ok,
                 json_escape(&err),
-                app.st.lock().unwrap().tunnel_url,
-                json_escape(&node_link(&app, host.as_deref(), None))
+                tunnel_url_now,
+                json_escape(&link_now)
             );
             send_resp(&mut sock, 200, "application/json; charset=utf-8", body.as_bytes(), &[]).await;
         }

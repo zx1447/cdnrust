@@ -238,7 +238,7 @@ fn rand_hex(n: usize) -> String {
 }
 
 // ---------------- 出站连接（支持 HTTPS_PROXY CONNECT，Percher 类平台） ----------------
-fn egress_proxy() -> Option<(String, u16)> {
+fn egress_proxy() -> Option<(String, u16, Option<String>)> {
     for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(v) = std::env::var(k) {
             let v = v.trim().to_string();
@@ -247,28 +247,41 @@ fn egress_proxy() -> Option<(String, u16)> {
                 .or_else(|| v.strip_prefix("https://"))
                 .unwrap_or(&v);
             let hostport = rest.split('/').next().unwrap_or("");
-            if let Some((h, p)) = hostport.rsplit_once(':') {
+            // 支持 user:pass@host:port
+            let (auth, hp) = match hostport.rsplit_once('@') {
+                Some((a, h)) => (Some(B64.encode(a)), h),
+                None => (None, hostport),
+            };
+            if let Some((h, p)) = hp.rsplit_once(':') {
                 if let Ok(port) = p.parse::<u16>() {
-                    return Some((h.to_string(), port));
+                    return Some((h.to_string(), port, auth));
                 }
             }
-            if !hostport.is_empty() {
-                return Some((hostport.to_string(), 8080));
+            if !hp.is_empty() {
+                return Some((hp.to_string(), 8080, auth));
             }
         }
     }
     None
 }
 async fn tcp_connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    if let Some((ph, pp)) = egress_proxy() {
+    if let Some((ph, pp, auth)) = egress_proxy() {
         let mut sock = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((ph.as_str(), pp)))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "egress connect timeout"))??;
-        let req = format!(
-            "CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\n\r\n",
-            h = host,
-            p = port
-        );
+        let req = match &auth {
+            Some(a) => format!(
+                "CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\nProxy-Authorization: Basic {a}\r\n\r\n",
+                h = host,
+                p = port,
+                a = a
+            ),
+            None => format!(
+                "CONNECT {h}:{p} HTTP/1.1\r\nHost: {h}:{p}\r\n\r\n",
+                h = host,
+                p = port
+            ),
+        };
         sock.write_all(req.as_bytes()).await?;
         // 读响应头到 \r\n\r\n
         let mut buf: Vec<u8> = Vec::new();

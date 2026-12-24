@@ -1730,28 +1730,35 @@ async fn ensure_cloudflared(app: &Arc<App>) -> Result<PathBuf, String> {
     Ok(bin)
 }
 async fn start_tunnel(app: Arc<App>) -> Result<String, String> {
-    {
+    let (existing_url, starting) = {
         let st = app.st.lock().unwrap();
-        if !st.tunnel_url.is_empty() && st.tunnel_child.is_some() {
-            return Ok(st.tunnel_url.clone());
-        }
-        if st.tunnel_starting {
-            drop(st);
-            for _ in 0..180 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let (url, starting) = {
-                    let st = app.st.lock().unwrap();
-                    (st.tunnel_url.clone(), st.tunnel_starting)
-                };
-                if !url.is_empty() {
-                    return Ok(url);
-                }
-                if !starting {
-                    break;
-                }
+        (
+            if st.tunnel_child.is_some() {
+                st.tunnel_url.clone()
+            } else {
+                String::new()
+            },
+            st.tunnel_starting,
+        )
+    };
+    if !existing_url.is_empty() {
+        return Ok(existing_url);
+    }
+    if starting {
+        for _ in 0..180 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let (url, still) = {
+                let st = app.st.lock().unwrap();
+                (st.tunnel_url.clone(), st.tunnel_starting)
+            };
+            if !url.is_empty() {
+                return Ok(url);
             }
-            return Err("tunnel start timeout".into());
+            if !still {
+                break;
+            }
         }
+        return Err("tunnel start timeout".into());
     }
     app.st.lock().unwrap().tunnel_starting = true;
     let result = start_tunnel_inner(app.clone()).await;

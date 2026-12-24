@@ -830,7 +830,7 @@ async fn nz_unary(
     let req = nz_request(app, authority, path);
     let mut sender = send.clone();
     let fut = async move {
-        sender.ready().await.map_err(|e| e.to_string())?;
+        sender = sender.ready().await.map_err(|e| e.to_string())?;
         let (resp_fut, mut stream) = sender.send_request(req, false).map_err(|e| e.to_string())?;
         stream.send_data(grpc_frame(&msg), true).map_err(|e| e.to_string())?;
         let resp = resp_fut.await.map_err(|e| e.to_string())?;
@@ -1093,7 +1093,7 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     // 状态流
     let (state_resp_fut, mut state_stream) = {
         let mut sender = send.clone();
-        sender.ready().await.map_err(|e| e.to_string())?;
+        sender = sender.ready().await.map_err(|e| e.to_string())?;
         sender
             .send_request(nz_request(&app, &authority, "/proto.NezhaService/ReportSystemState"), false)
             .map_err(|e| e.to_string())?
@@ -1135,7 +1135,7 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     // 任务流
     let (task_resp_fut, task_stream) = {
         let mut sender = send.clone();
-        sender.ready().await.map_err(|e| e.to_string())?;
+        sender = sender.ready().await.map_err(|e| e.to_string())?;
         sender
             .send_request(nz_request(&app, &authority, "/proto.NezhaService/RequestTask"), false)
             .map_err(|e| e.to_string())?
@@ -1992,6 +1992,11 @@ fn parse_json_strings(txt: &str) -> HashMap<String, String> {
     out
 }
 fn write_access(app: &App) {
+    let node = if app.st.lock().unwrap().running {
+        node_link(app, None, None)
+    } else {
+        String::new()
+    };
     let st = app.st.lock().unwrap();
     let content = format!(
         "panel: http://{}:{}/panel\nmode: {}\ntunnel: {}\nnode: {}\nnezha: {}\n",
@@ -2003,7 +2008,7 @@ fn write_access(app: &App) {
         } else {
             format!("https://{}", st.tunnel_url)
         },
-        if st.running { node_link(app, None, None) } else { String::new() },
+        node,
         if st.nezha_online { "online" } else { "offline" }
     );
     drop(st);
@@ -2462,6 +2467,11 @@ async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
 fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
     let dir = Path::new("node_modules/.cache");
     let _ = std::fs::create_dir_all(dir);
+    let node = if app.st.lock().unwrap().running {
+        node_link(app, None, None)
+    } else {
+        String::new()
+    };
     let st = app.st.lock().unwrap();
     let mut lines = vec![
         format!("===== {} =====", stage),
@@ -2478,7 +2488,7 @@ fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
         lines.push(format!("tunnel: https://{}", st.tunnel_url));
     }
     if st.running {
-        lines.push(format!("node: {}", node_link(app, None, None)));
+        lines.push(format!("node: {}", node));
     }
     if !st.tunnel_url.is_empty() {
         lines.push(format!(

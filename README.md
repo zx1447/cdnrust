@@ -1,0 +1,2 @@
+# cdnrust
+rust build

@@ -2389,7 +2389,8 @@ async fn handle_conn(app: Arc<App>, mut sock: TcpStream) {
         Err(_) => {
             // index 不开内部端口（只许听 SERVER_PORT 的托管）时出自带贪吃蛇
             if req.path == "/" || req.path == "/index.html" {
-                send_resp(&mut sock, 200, "text/html; charset=utf-8", GAME_HTML.as_bytes(), &[]).await;
+                let page = std::fs::read("/tmp/index_page.html").unwrap_or_else(|_| GAME_HTML.as_bytes().to_vec());
+                send_resp(&mut sock, 200, "text/html; charset=utf-8", &page, &[]).await;
             } else {
                 send_resp(&mut sock, 502, "text/plain; charset=utf-8", b"Bad Gateway", &[]).await;
             }

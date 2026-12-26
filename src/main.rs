@@ -1868,6 +1868,7 @@ fn stop_tunnel(app: &App) {
     let mut st = app.st.lock().unwrap();
     if let Some(mut c) = st.tunnel_child.take() {
         let _ = c.start_kill();
+        tokio::spawn(async move { let _ = c.wait().await; });
     }
     st.tunnel_url.clear();
     st.tunnel_starting = false;
@@ -2301,6 +2302,14 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             write_access(&app);
             app.log("节点已停止（哪吒保留）");
             send_resp(&mut sock, 200, "application/json", b"{\"ok\":true}", &[]).await;
+            // self_exec_trim: 停止后自 exec 重启，内存回落到初始占用
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Ok(exe) = std::env::current_exe() {
+                    use std::os::unix::process::CommandExt;
+                    let _ = std::process::Command::new(&exe).env("PROXY", "off").exec();
+                }
+            });
         }
         _ => {
             send_resp(&mut sock, 404, "application/json", b"{\"ok\":false}", &[]).await;

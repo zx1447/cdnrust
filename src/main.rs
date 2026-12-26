@@ -2387,10 +2387,73 @@ async fn handle_conn(app: Arc<App>, mut sock: TcpStream) {
             let _ = tokio::io::copy_bidirectional(&mut sock, &mut upstream).await;
         }
         Err(_) => {
-            send_resp(&mut sock, 502, "text/plain; charset=utf-8", b"Bad Gateway", &[]).await;
+            // index 不开内部端口（只许听 SERVER_PORT 的托管）时出自带贪吃蛇
+            if req.path == "/" || req.path == "/index.html" {
+                send_resp(&mut sock, 200, "text/html; charset=utf-8", GAME_HTML.as_bytes(), &[]).await;
+            } else {
+                send_resp(&mut sock, 502, "text/plain; charset=utf-8", b"Bad Gateway", &[]).await;
+            }
         }
     }
 }
+const GAME_HTML: &str = r##"<!doctype html><html lang=en><head><meta charset=utf-8>
+<title>Snake Game</title><style>
+*{box-sizing:border-box}body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px 16px;text-align:center}
+h1{margin:0 0 6px;font-size:34px}p{color:#aab3c5;margin:4px 0 14px}
+#wrap{max-width:440px;margin:0 auto}canvas{background:#111827;border:2px solid #26324a;border-radius:12px;width:100%;max-width:420px;aspect-ratio:1;touch-action:none}
+.bar{display:flex;justify-content:space-between;max-width:420px;margin:10px auto;font-size:16px}
+button{background:#1d4ed8;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer;margin:4px}
+button:hover{background:#2563eb}.pad{display:grid;grid-template-columns:repeat(3,64px);gap:6px;justify-content:center;margin-top:10px}
+.pad button{padding:14px 0;font-size:18px}.pad .empty{visibility:hidden}
+</style></head><body><div id=wrap>
+<h1>Snake</h1><p>Use arrow keys, WASD, swipe, or the buttons below.</p>
+<div class=bar><span>Score: <b id=score>0</b></span><span>Best: <b id=best>0</b></span></div>
+<canvas id=game width=420 height=420></canvas>
+<div><button id=start>Start</button><button id=pause>Pause</button></div>
+<div class=pad><span class=empty></span><button data-dir=up>&#9650;</button><span class=empty></span>
+<button data-dir=left>&#9664;</button><button data-dir=down>&#9660;</button><button data-dir=right>&#9654;</button></div>
+<p id=msg>Press Start to play.</p></div>
+<script>
+var c=document.getElementById('game'),x=c.getContext('2d'),N=21,S=20;
+var snake,dir,nextDir,food,score,best=+(localStorage.getItem('snakeBest')||0),timer=null,speed;
+document.getElementById('best').textContent=best;
+function placeFood(){while(true){food={x:Math.floor(Math.random()*N),y:Math.floor(Math.random()*N)};
+if(!snake.some(function(s){return s.x===food.x&&s.y===food.y}))return;}}
+function reset(){snake=[{x:10,y:10},{x:9,y:10},{x:8,y:10}];dir={x:1,y:0};nextDir=dir;score=0;speed=160;
+document.getElementById('score').textContent=0;placeFood();draw();
+document.getElementById('msg').textContent='Press Start to play.';}
+function draw(){x.fillStyle='#111827';x.fillRect(0,0,420,420);
+x.strokeStyle='#1b2436';for(var i=1;i<N;i++){x.beginPath();x.moveTo(i*S,0);x.lineTo(i*S,420);x.stroke();
+x.beginPath();x.moveTo(0,i*S);x.lineTo(420,i*S);x.stroke();}
+x.fillStyle='#f87171';x.beginPath();x.arc(food.x*S+10,food.y*S+10,8,0,7);x.fill();
+snake.forEach(function(s,i){x.fillStyle=i?'#4ade80':'#bbf7d0';x.fillRect(s.x*S+1,s.y*S+1,S-2,S-2);});}
+function step(){dir=nextDir;var head={x:snake[0].x+dir.x,y:snake[0].y+dir.y};
+if(head.x<0||head.y<0||head.x>=N||head.y>=N||snake.some(function(s){return s.x===head.x&&s.y===head.y})){
+clearInterval(timer);timer=null;document.getElementById('msg').textContent='Game over! Score '+score+'. Press Start to play again.';
+document.getElementById('start').textContent='Play Again';return;}
+snake.unshift(head);
+if(head.x===food.x&&head.y===food.y){score+=10;document.getElementById('score').textContent=score;
+if(score>best){best=score;localStorage.setItem('snakeBest',best);document.getElementById('best').textContent=best;}
+placeFood();if(speed>70){speed-=4;clearInterval(timer);timer=setInterval(step,speed);}}
+else snake.pop();draw();}
+function setDir(d){var m={up:{x:0,y:-1},down:{x:0,y:1},left:{x:-1,y:0},right:{x:1,y:0}}[d];
+if(m&&!(m.x===-dir.x&&m.y===-dir.y))nextDir=m;}
+function start(){if(timer)return;if(document.getElementById('start').textContent==='Play Again')reset();
+document.getElementById('start').textContent='Start';document.getElementById('msg').textContent='Good luck!';
+timer=setInterval(step,speed);}
+document.getElementById('start').onclick=start;
+document.getElementById('pause').onclick=function(){if(timer){clearInterval(timer);timer=null;
+document.getElementById('msg').textContent='Paused. Press Start to continue.';}};
+document.querySelectorAll('[data-dir]').forEach(function(b){b.onclick=function(){setDir(b.dataset.dir);start();};});
+document.addEventListener('keydown',function(e){var k=e.key.toLowerCase();
+var m={arrowup:'up',w:'up',arrowdown:'down',s:'down',arrowleft:'left',a:'left',arrowright:'right',d:'right'}[k];
+if(m){e.preventDefault();setDir(m);start();}if(k===' '){e.preventDefault();start();}});
+var tx=0,ty=0;c.addEventListener('touchstart',function(e){tx=e.touches[0].clientX;ty=e.touches[0].clientY;});
+c.addEventListener('touchend',function(e){var dx=e.changedTouches[0].clientX-tx,dy=e.changedTouches[0].clientY-ty;
+if(Math.max(Math.abs(dx),Math.abs(dy))<24)return;
+setDir(Math.abs(dx)>Math.abs(dy)?(dx>0?'right':'left'):(dy>0?'down':'up'));start();});
+reset();
+</script></body></html>"##;
 async fn mux_server(app: Arc<App>) {
     let listener = match TcpListener::bind(("0.0.0.0", app.cfg.mux_port)).await {
         Ok(l) => l,

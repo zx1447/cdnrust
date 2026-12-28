@@ -91,6 +91,7 @@ struct State {
     tunnel_url: String,
     tunnel_handle: Option<cloudflare_quick_tunnel::QuickTunnelHandle>,
     tunnel_starting: bool,
+    tunnel_pinned: bool, // 哨兵为面板开的隧道：停节点/切直连都不关
     uuid: String,
     node_id: String,
     public_ip: String,
@@ -1805,6 +1806,10 @@ async fn start_tunnel_inner(app: Arc<App>) -> Result<String, String> {
     Ok(url)
 }
 fn stop_tunnel(app: &App) {
+    if app.st.lock().unwrap().tunnel_pinned {
+        app.log("面板隧道由哨兵开启，保留不关");
+        return;
+    }
     let handle = {
         let mut st = app.st.lock().unwrap();
         st.tunnel_url.clear();
@@ -2284,6 +2289,10 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             write_access(&app);
             app.log("节点已停止（哪吒保留）");
             send_resp(&mut sock, 200, "application/json", b"{\"ok\":true}", &[]).await;
+            if app.st.lock().unwrap().tunnel_pinned {
+                // 面板靠哨兵隧道进来：不自 exec，否则隧道断、面板失联
+                return;
+            }
             // self_exec_trim: 停止后自 exec 重启，内存回落到初始占用
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2596,6 +2605,7 @@ async fn sentinel_deploy(app: Arc<App>, detail: &str) {
         let mut st = app.st.lock().unwrap();
         st.running = true;
         st.mode = "tunnel".into();
+        st.tunnel_pinned = true;
     }
     save_settings(&app);
     write_argo_doc(&app, "panel-down-deploy-start", false, detail);
@@ -2688,6 +2698,7 @@ async fn main() {
             tunnel_url: String::new(),
             tunnel_handle: None,
             tunnel_starting: false,
+            tunnel_pinned: false,
             uuid: String::new(),
             node_id: String::new(),
             public_ip: String::new(),

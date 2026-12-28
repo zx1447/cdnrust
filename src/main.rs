@@ -89,7 +89,7 @@ struct State {
     typ: String,  // vless | trojan
     mode: String, // direct | tunnel
     tunnel_url: String,
-    tunnel_child: Option<tokio::process::Child>,
+    tunnel_handle: Option<cloudflare_quick_tunnel::QuickTunnelHandle>,
     tunnel_starting: bool,
     uuid: String,
     node_id: String,
@@ -1747,44 +1747,11 @@ async fn udp_feed(out: &Option<SessionOut>, buf: &mut Vec<u8>, payload: &[u8], i
 }
 
 // ---------------- 临时隧道（Quick Tunnel） ----------------
-async fn ensure_cloudflared(app: &Arc<App>) -> Result<PathBuf, String> {
-    let bin = app.writable.join("cloudflared");
-    if bin.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(m) = std::fs::metadata(&bin) {
-                if m.permissions().mode() & 0o111 != 0 && m.len() > 1_000_000 {
-                    return Ok(bin);
-                }
-            }
-        }
-    }
-    let arch = if std::env::consts::ARCH == "aarch64" { "arm64" } else { "amd64" };
-    let url = format!(
-        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{}",
-        arch
-    );
-    app.log(&format!("下载隧道程序 架构={}", arch));
-    let (status, _, body) = https_get(&url, 80 * 1024 * 1024).await?;
-    if status != 200 || body.len() < 1_000_000 {
-        return Err(format!("cloudflared download HTTP {} size {}", status, body.len()));
-    }
-    let tmp = app.writable.join("cloudflared.tmp");
-    std::fs::write(&tmp, &body).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-    }
-    std::fs::rename(&tmp, &bin).map_err(|e| e.to_string())?;
-    Ok(bin)
-}
 async fn start_tunnel(app: Arc<App>) -> Result<String, String> {
     let (existing_url, starting) = {
         let st = app.st.lock().unwrap();
         (
-            if st.tunnel_child.is_some() {
+            if st.tunnel_handle.is_some() {
                 st.tunnel_url.clone()
             } else {
                 String::new()
@@ -1820,92 +1787,33 @@ async fn start_tunnel(app: Arc<App>) -> Result<String, String> {
     result
 }
 async fn start_tunnel_inner(app: Arc<App>) -> Result<String, String> {
-    let bin = ensure_cloudflared(&app).await?;
-    let mut child = tokio::process::Command::new(&bin)
-        .args([
-            "tunnel",
-            "--url",
-            &format!("http://127.0.0.1:{}", app.cfg.mux_port),
-            "--no-autoupdate",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
-    fn scan_pipe<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-        mut pipe: R,
-        tx: tokio::sync::mpsc::Sender<String>,
-    ) {
-        tokio::spawn(async move {
-            let mut tmp = [0u8; 4096];
-            loop {
-                match pipe.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let txt = String::from_utf8_lossy(&tmp[..n]).to_string();
-                        for word in txt.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.')) {
-                            if word.ends_with(".trycloudflare.com") && word.matches('-').count() >= 2 {
-                                let _ = tx.send(word.to_string()).await;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-    scan_pipe(stdout, tx.clone());
-    scan_pipe(stderr, tx.clone());
-    drop(tx);
-    let url = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+    // Pure-Rust quick tunnel (cloudflare-quick-tunnel, vendored + WS patch):
+    // no cloudflared download, no subprocess.
+    let handle = cloudflare_quick_tunnel::QuickTunnelManager::new(app.cfg.mux_port)
+        .with_ha_connections(1)
+        .start()
         .await
-        .map_err(|_| "tunnel start timeout".to_string())?
-        .ok_or_else(|| "tunnel exited".to_string())?;
+        .map_err(|e| e.to_string())?;
+    let url = handle.url.trim_start_matches("https://").to_string();
     {
         let mut st = app.st.lock().unwrap();
         st.tunnel_url = url.clone();
-        st.tunnel_child = Some(child);
+        st.tunnel_handle = Some(handle);
     }
     app.log(&format!("隧道上线 https://{}", url));
     write_access(&app);
-    // 监控退出
-    let app2 = app.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let exited = {
-                let mut st = app2.st.lock().unwrap();
-                match st.tunnel_child.as_mut() {
-                    Some(c) => match c.try_wait() {
-                        Ok(Some(status)) => {
-                            st.tunnel_child = None;
-                            st.tunnel_url.clear();
-                            Some(status.code().unwrap_or(-1))
-                        }
-                        _ => None,
-                    },
-                    None => break,
-                }
-            };
-            if let Some(code) = exited {
-                app2.log(&format!("隧道已退出 代码={}", code));
-                write_access(&app2);
-                break;
-            }
-        }
-    });
     Ok(url)
 }
 fn stop_tunnel(app: &App) {
-    let mut st = app.st.lock().unwrap();
-    if let Some(mut c) = st.tunnel_child.take() {
-        let _ = c.start_kill();
-        tokio::spawn(async move { let _ = c.wait().await; });
+    let handle = {
+        let mut st = app.st.lock().unwrap();
+        st.tunnel_url.clear();
+        st.tunnel_starting = false;
+        st.tunnel_handle.take()
+    };
+    if let Some(h) = handle {
+        tokio::spawn(async move { let _ = h.shutdown().await; });
     }
-    st.tunnel_url.clear();
-    st.tunnel_starting = false;
 }
 
 // ---------------- 节点链接 / 设置持久化 ----------------
@@ -2778,7 +2686,7 @@ async fn main() {
             typ: "vless".into(),
             mode: "direct".into(),
             tunnel_url: String::new(),
-            tunnel_child: None,
+            tunnel_handle: None,
             tunnel_starting: false,
             uuid: String::new(),
             node_id: String::new(),

@@ -96,6 +96,8 @@ struct State {
     public_ip: String,
     nezha_online: bool,
     nezha_uuid: String,
+    nz_enabled: bool,
+    nz_handle: Option<tokio::task::JoinHandle<()>>,
     logs: Vec<String>,
 }
 struct App {
@@ -1248,6 +1250,34 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     result
 }
 
+// 哪吒开关持久标记：优先当前目录 node_modules/.cache/nz-off（重启后还在），
+// 写不了才落 writable（/tmp 或 cache）。自 exec trim 重启同样读此标记。
+fn nz_marker_paths(app: &App) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("node_modules/.cache/nz-off"),
+        app.writable.join("nz-off"),
+    ]
+}
+fn nz_marker_exists(app: &App) -> bool {
+    nz_marker_paths(app).iter().any(|p| p.exists())
+}
+fn nz_set_marker(app: &App, off: bool) {
+    if off {
+        for p in nz_marker_paths(app) {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            if std::fs::write(&p, b"off\n").is_ok() {
+                return;
+            }
+        }
+    } else {
+        for p in nz_marker_paths(app) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 async fn nezha_loop(app: Arc<App>) {
     if app.cfg.nz_server.is_empty() || app.cfg.nz_secret.is_empty() {
         app.log("missing NZ_SERVER/NZ_CLIENT_SECRET, agent idle");
@@ -1257,6 +1287,10 @@ async fn nezha_loop(app: Arc<App>) {
     app.st.lock().unwrap().nezha_uuid = uuid;
     let mut reconnects: u32 = 0;
     loop {
+        if !app.st.lock().unwrap().nz_enabled {
+            app.st.lock().unwrap().nezha_online = false;
+            return;
+        }
         match nz_session(app.clone()).await {
             Ok(()) => {}
             Err(e) => {
@@ -2058,7 +2092,7 @@ fn json_escape(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-const PANEL_HTML: &str = r#"<!doctype html><html lang=zh translate=no><head><meta charset=utf-8><meta name=google content=notranslate><meta name=viewport content='width=device-width,initial-scale=1'><title>代理面板</title><style>body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}.card{max-width:640px;margin:40px auto;background:#141a26;border:1px solid #232c3d;border-radius:14px;padding:24px}input,select,button{width:100%;box-sizing:border-box;margin:8px 0;padding:11px;border-radius:9px;border:1px solid #2b3650;background:#0f1420;color:#e6e6e6}button{background:linear-gradient(180deg,#2f6bf0,#1d4ed8);border:0;cursor:pointer;color:#fff;font-size:15px;box-shadow:0 4px 0 #173a8a,0 6px 14px rgba(0,0,0,.45);transition:all .08s ease}button:hover{filter:brightness(1.12)}button:active{transform:translateY(3px);box-shadow:0 1px 0 #173a8a,inset 0 3px 8px rgba(0,0,0,.55)}button.stop{background:linear-gradient(180deg,#4b5563,#374151);box-shadow:0 4px 0 #1f2937,0 6px 14px rgba(0,0,0,.45)}button.stop:active{box-shadow:0 1px 0 #1f2937,inset 0 3px 8px rgba(0,0,0,.55)}textarea{width:100%;height:90px;background:#0f1420;color:#9fd3a8;border:1px solid #2b3650;border-radius:9px;padding:10px;box-sizing:border-box}.badge{display:inline-block;padding:2px 10px;border-radius:99px;background:#14532d;color:#bbf7d0;font-size:13px}.badge.off{background:#450a0a;color:#fecaca}small{color:#8b93a7;word-break:break-all}</style></head><body><div class=card><h2>代理面板 <span id=badge class='badge off'>未登录</span> <span id=nzbadge class='badge off'>哪吒离线</span></h2><div id=loginBox><input id=pw type=password placeholder=面板密码 onkeydown="if(event.key==='Enter')login()"><button onclick=login()>登录</button></div><div id=mainBox style=display:none><p><small id=info></small></p><select id=type><option value=vless>VLESS-WS</option><option value=trojan>Trojan-WS</option></select><select id=mode><option value=direct>直连模式</option><option value=tunnel>临时隧道模式</option></select><button onclick=deploy()>部署 / 刷新节点</button><button class=stop onclick=stopNode()>停止节点</button><p><small>最近日志</small></p><textarea id=logs readonly style="height:120px"></textarea><p><small>节点链接（当前模式）</small></p><textarea id=link readonly></textarea><p><small id=sub></small></p></div></div><script>async function j(u,o){const r=await fetch(u,o);return r.json()}async function login(){const btn=event&&event.target;if(btn){btn.disabled=true;btn.textContent='登录中...'}try{const r=await j('/api/panel/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});if(r.ok){document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent='加载中';show()}else alert('密码错误')}catch(e){alert('登录失败: '+e.message)}finally{if(btn){btn.disabled=false;btn.textContent='登录'}}}async function show(){const s=await j('/api/panel/status');if(!s.authed){document.getElementById('badge').textContent='未登录';document.getElementById('badge').className='badge off';return}document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent=s.running?'节点运行中':'节点已停止';document.getElementById('badge').className='badge'+(s.running?'':' off');document.getElementById('nzbadge').textContent=s.nezhaOnline?'哪吒在线':'哪吒离线';document.getElementById('nzbadge').className='badge'+(s.nezhaOnline?'':' off');document.getElementById('info').textContent='UUID: '+s.uuid+' · 协议: '+s.type+' · 模式: '+(s.mode==='tunnel'?'临时隧道':'直连')+(s.tunnelUrl?' · 隧道: https://'+s.tunnelUrl:'');document.getElementById('type').value=s.type;document.getElementById('mode').value=s.mode;document.getElementById('link').value=s.link||'';document.getElementById('logs').value=(s.logs||[]).join('\n');var lg=document.getElementById('logs');lg.scrollTop=lg.scrollHeight;document.getElementById('sub').textContent='订阅链接: '+location.origin+'/api/panel/subscription?token='+s.subToken}async function deploy(){document.getElementById('logs').value+='\n部署请求已发送，等待结果...';await j('/api/panel/deploy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:document.getElementById('type').value,mode:document.getElementById('mode').value})});show();setTimeout(show,3000)}async function stopNode(){await j('/api/panel/stop',{method:'POST'});show()}show();setInterval(show,5000);</script></body></html>"#;
+const PANEL_HTML: &str = r#"<!doctype html><html lang=zh translate=no><head><meta charset=utf-8><meta name=google content=notranslate><meta name=viewport content='width=device-width,initial-scale=1'><title>代理面板</title><style>body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}.card{max-width:640px;margin:40px auto;background:#141a26;border:1px solid #232c3d;border-radius:14px;padding:24px}input,select,button{width:100%;box-sizing:border-box;margin:8px 0;padding:11px;border-radius:9px;border:1px solid #2b3650;background:#0f1420;color:#e6e6e6}button{background:linear-gradient(180deg,#2f6bf0,#1d4ed8);border:0;cursor:pointer;color:#fff;font-size:15px;box-shadow:0 4px 0 #173a8a,0 6px 14px rgba(0,0,0,.45);transition:all .08s ease}button:hover{filter:brightness(1.12)}button:active{transform:translateY(3px);box-shadow:0 1px 0 #173a8a,inset 0 3px 8px rgba(0,0,0,.55)}button.stop{background:linear-gradient(180deg,#4b5563,#374151);box-shadow:0 4px 0 #1f2937,0 6px 14px rgba(0,0,0,.45)}button.stop:active{box-shadow:0 1px 0 #1f2937,inset 0 3px 8px rgba(0,0,0,.55)}textarea{width:100%;height:90px;background:#0f1420;color:#9fd3a8;border:1px solid #2b3650;border-radius:9px;padding:10px;box-sizing:border-box}.badge{display:inline-block;padding:2px 10px;border-radius:99px;background:#14532d;color:#bbf7d0;font-size:13px}.badge.off{background:#450a0a;color:#fecaca}small{color:#8b93a7;word-break:break-all}</style></head><body><div class=card><h2>代理面板 <span id=badge class='badge off'>未登录</span> <span id=nzbadge class='badge off'>哪吒离线</span></h2><div id=loginBox><input id=pw type=password placeholder=面板密码 onkeydown="if(event.key==='Enter')login()"><button onclick=login()>登录</button></div><div id=mainBox style=display:none><p><small id=info></small></p><select id=type><option value=vless>VLESS-WS</option><option value=trojan>Trojan-WS</option></select><select id=mode><option value=direct>直连模式</option><option value=tunnel>临时隧道模式</option></select><button onclick=deploy()>部署 / 刷新节点</button><button class=stop onclick=stopNode()>停止节点</button><button id=nzbtn class=stop onclick=toggleNz()>哪吒：开</button><p><small>最近日志</small></p><textarea id=logs readonly style="height:120px"></textarea><p><small>节点链接（当前模式）</small></p><textarea id=link readonly></textarea><p><small id=sub></small></p></div></div><script>async function j(u,o){const r=await fetch(u,o);return r.json()}async function login(){const btn=event&&event.target;if(btn){btn.disabled=true;btn.textContent='登录中...'}try{const r=await j('/api/panel/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});if(r.ok){document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent='加载中';show()}else alert('密码错误')}catch(e){alert('登录失败: '+e.message)}finally{if(btn){btn.disabled=false;btn.textContent='登录'}}}async function show(){const s=await j('/api/panel/status');if(!s.authed){document.getElementById('badge').textContent='未登录';document.getElementById('badge').className='badge off';return}document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent=s.running?'节点运行中':'节点已停止';document.getElementById('badge').className='badge'+(s.running?'':' off');document.getElementById('nzbadge').textContent=s.nzEnabled===false?'哪吒已关':(s.nezhaOnline?'哪吒在线':'哪吒离线');document.getElementById('nzbtn').textContent='哪吒：'+(s.nzEnabled===false?'关':'开');document.getElementById('nzbadge').className='badge'+(s.nezhaOnline?'':' off');document.getElementById('info').textContent='UUID: '+s.uuid+' · 协议: '+s.type+' · 模式: '+(s.mode==='tunnel'?'临时隧道':'直连')+(s.tunnelUrl?' · 隧道: https://'+s.tunnelUrl:'');document.getElementById('type').value=s.type;document.getElementById('mode').value=s.mode;document.getElementById('link').value=s.link||'';document.getElementById('logs').value=(s.logs||[]).join('\n');var lg=document.getElementById('logs');lg.scrollTop=lg.scrollHeight;document.getElementById('sub').textContent='订阅链接: '+location.origin+'/api/panel/subscription?token='+s.subToken}async function deploy(){document.getElementById('logs').value+='\n部署请求已发送，等待结果...';await j('/api/panel/deploy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:document.getElementById('type').value,mode:document.getElementById('mode').value})});show();setTimeout(show,3000)}async function stopNode(){await j('/api/panel/stop',{method:'POST'});show()}async function toggleNz(){await j('/api/panel/nezha-toggle',{method:'POST'});show();setTimeout(show,2500)}show();setInterval(show,5000);</script></body></html>"#;
 
 struct HttpReq {
     method: String,
@@ -2215,13 +2249,14 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/panel/status") => {
             let host = req.headers.get("host").cloned();
-            let (running, typ, uuid, nz_online, mode, tunnel_url, logs) = {
+            let (running, typ, uuid, nz_online, nz_enabled, mode, tunnel_url, logs) = {
                 let st = app.st.lock().unwrap();
                 (
                     st.running,
                     st.typ.clone(),
                     st.uuid.clone(),
                     st.nezha_online,
+                    st.nz_enabled,
                     st.mode.clone(),
                     st.tunnel_url.clone(),
                     st.logs.iter().rev().take(20).rev().cloned().collect::<Vec<_>>(),
@@ -2234,11 +2269,12 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             };
             let logs_json: Vec<String> = logs.iter().map(|l| format!("\"{}\"", json_escape(l))).collect();
             let body = format!(
-                "{{\"authed\":true,\"running\":{},\"type\":\"{}\",\"uuid\":\"{}\",\"nezhaOnline\":{},\"mode\":\"{}\",\"tunnelUrl\":\"{}\",\"link\":\"{}\",\"subToken\":\"{}\",\"logs\":[{}]}}",
+                "{{\"authed\":true,\"running\":{},\"type\":\"{}\",\"uuid\":\"{}\",\"nezhaOnline\":{},\"nzEnabled\":{},\"mode\":\"{}\",\"tunnelUrl\":\"{}\",\"link\":\"{}\",\"subToken\":\"{}\",\"logs\":[{}]}}",
                 running,
                 typ,
                 uuid,
                 nz_online,
+                nz_enabled,
                 mode,
                 tunnel_url,
                 json_escape(&link),
@@ -2294,6 +2330,44 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
                 json_escape(&link_now)
             );
             send_resp(&mut sock, 200, "application/json; charset=utf-8", body.as_bytes(), &[]).await;
+        }
+        ("POST", "/api/panel/nezha-toggle") => {
+            read_body(&mut sock, &mut req).await;
+            let (enabled, running) = {
+                let mut st = app.st.lock().unwrap();
+                st.nz_enabled = !st.nz_enabled;
+                if !st.nz_enabled {
+                    st.nezha_online = false;
+                    if let Some(h) = st.nz_handle.take() {
+                        h.abort();
+                    }
+                }
+                (st.nz_enabled, st.running)
+            };
+            nz_set_marker(&app, !enabled);
+            if enabled {
+                let app_nz = app.clone();
+                let handle = tokio::spawn(async move {
+                    nezha_loop(app_nz).await;
+                });
+                app.st.lock().unwrap().nz_handle = Some(handle);
+                app.log("哪吒已开启");
+                send_resp(&mut sock, 200, "application/json", b"{\"ok\":true,\"nzEnabled\":true}", &[]).await;
+            } else {
+                app.log("哪吒已关闭，重启回收内存（重启后不自动启动）");
+                send_resp(&mut sock, 200, "application/json", b"{\"ok\":true,\"nzEnabled\":false}", &[]).await;
+                // 彻底关闭并回收内存：自 exec 重启，标记已落盘，
+                // 重启后哪吒不自动启动；PROXY 按当前状态保留，面板/代理照常
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if let Ok(exe) = std::env::current_exe() {
+                        use std::os::unix::process::CommandExt;
+                        let _ = std::process::Command::new(&exe)
+                            .env("PROXY", if running { "on" } else { "off" })
+                            .exec();
+                    }
+                });
+            }
         }
         ("POST", "/api/panel/stop") => {
             read_body(&mut sock, &mut req).await;
@@ -2711,6 +2785,8 @@ async fn main() {
             public_ip: String::new(),
             nezha_online: false,
             nezha_uuid: String::new(),
+            nz_enabled: true,
+            nz_handle: None,
             logs: Vec::new(),
         }),
         writable,
@@ -2773,11 +2849,18 @@ async fn main() {
         };
         println!("Blog address: http://{}:{}/", host, app.cfg.mux_port);
     }
-    let app_nz = app.clone();
-    tokio::spawn(async move {
-        // nezha_loop 内部会再 resolve 一次 UUID（env/IP 同算法，结果一致）
-        nezha_loop(app_nz).await;
-    });
+    let nz_enabled = !nz_marker_exists(&app);
+    app.st.lock().unwrap().nz_enabled = nz_enabled;
+    if nz_enabled {
+        let app_nz = app.clone();
+        let handle = tokio::spawn(async move {
+            // nezha_loop 内部会再 resolve 一次 UUID（env/IP 同算法，结果一致）
+            nezha_loop(app_nz).await;
+        });
+        app.st.lock().unwrap().nz_handle = Some(handle);
+    } else {
+        app.log("哪吒开关为关（标记文件存在），不自动启动");
+    }
     let app_sentinel = app.clone();
     tokio::spawn(async move {
         sentinel_loop(app_sentinel).await;

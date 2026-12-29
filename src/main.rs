@@ -34,6 +34,7 @@ struct Cfg {
     nz_secret: String,
     nz_tls: bool,
     nz_delay: u64,
+    nz_delay_random: bool,
     disable_command: bool,
     panel_password: String,
     proxy_on: bool,
@@ -64,6 +65,8 @@ impl Cfg {
             nz_secret: secret,
             nz_tls: !matches!(tls_env.to_lowercase().as_str(), "0" | "false" | "no"),
             nz_delay: env_or("NZ_REPORT_DELAY", "4").parse::<u64>().unwrap_or(4).max(1),
+            // 未显式设 NZ_REPORT_DELAY 时默认 4~7 秒随机上报防齐发；显式设置固定按变量
+            nz_delay_random: std::env::var("NZ_REPORT_DELAY").map(|v| v.is_empty()).unwrap_or(true),
             disable_command: matches!(
                 env_or("NZ_DISABLE_COMMAND", "").to_lowercase().as_str(),
                 "1" | "true" | "yes"
@@ -1223,7 +1226,10 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     }
 
     let delay = app.cfg.nz_delay;
-    let mut state_tick = tokio::time::interval(Duration::from_secs(delay));
+    let delay_random = app.cfg.nz_delay_random;
+    // 首报立即发，之后默认 4~7 秒随机（显式 NZ_REPORT_DELAY 则固定）
+    let state_sleep = tokio::time::sleep(Duration::from_millis(0));
+    tokio::pin!(state_sleep);
     let mut hb_tick = tokio::time::interval(Duration::from_secs(45));
     let mut info_tick = tokio::time::interval(Duration::from_secs(600));
     let mut geo_tick = tokio::time::interval(Duration::from_secs(1800));
@@ -1244,11 +1250,17 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
                 _ = fail_notify.notified() => {
                     return Err("stream closed".into());
                 }
-                _ = state_tick.tick() => {
+                _ = &mut state_sleep => {
                     state_stream
                         .send_data(grpc_frame(&state_message()), false)
                         .map_err(|e| format!("state write {}", e))?;
                     app.st.lock().unwrap().nezha_online = true;
+                    let next_ms = if delay_random {
+                        4000 + (u64::from_str_radix(&rand_hex(2), 16).unwrap_or(0) % 3000)
+                    } else {
+                        delay * 1000
+                    };
+                    state_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(next_ms));
                 }
                 _ = hb_tick.tick() => {
                     // 应用层心跳：h2 ping 只测 CF 边缘，必须等面板 trailers

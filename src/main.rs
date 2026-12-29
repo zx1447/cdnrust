@@ -915,6 +915,34 @@ fn task_result(id: u64, typ: u64, delay: f32, data: &str, ok: bool) -> Vec<u8> {
     pb_bool(5, ok, &mut out);
     out
 }
+// JoinHandle 丢弃不等于取消：守卫保证会话早退/被 abort 时子任务一并取消，不残留
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+// 子进程超时必须整组杀掉：只丢 future 时 sh 及其子进程会继续跑（句柄/进程泄漏）
+async fn run_cmd_output(mut cmd: tokio::process::Command, secs: u64) -> Option<std::process::Output> {
+    cmd.kill_on_drop(true)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().ok()?;
+    let pid = child.id().unwrap_or(0) as i32;
+    match tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output()).await {
+        Ok(Ok(o)) => Some(o),
+        _ => {
+            if pid > 0 {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            None
+        }
+    }
+}
 async fn run_task(app: Arc<App>, task: HashMap<u64, Vec<PbVal>>) -> Option<Vec<u8>> {
     // 官方 TaskType: 1 HTTPGet, 2 ICMPPing, 3 TCPPing, 4 Command, 7 ReportHostInfo,
     // 10 Keepalive, 12 ReportConfig
@@ -927,16 +955,10 @@ async fn run_task(app: Arc<App>, task: HashMap<u64, Vec<PbVal>>) -> Option<Vec<u
             if app.cfg.disable_command {
                 return Some(task_result(id, typ, 0.0, "command execution disabled", false));
             }
-            let out = tokio::time::timeout(
-                Duration::from_secs(30),
-                tokio::process::Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(&data)
-                    .output(),
-            )
-            .await;
-            match out {
-                Ok(Ok(o)) => {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(&data);
+            match run_cmd_output(cmd, 30).await {
+                Some(o) => {
                     let mut s = String::from_utf8_lossy(&o.stdout).to_string();
                     s.push_str(&String::from_utf8_lossy(&o.stderr));
                     if s.len() > 1024 * 1024 {
@@ -944,7 +966,7 @@ async fn run_task(app: Arc<App>, task: HashMap<u64, Vec<PbVal>>) -> Option<Vec<u
                     }
                     Some(task_result(id, typ, 0.0, &s, o.status.success()))
                 }
-                _ => Some(task_result(id, typ, 0.0, "command timeout/error", false)),
+                None => Some(task_result(id, typ, 0.0, "command timeout/error", false)),
             }
         }
         3 => {
@@ -1008,15 +1030,10 @@ async fn run_task(app: Arc<App>, task: HashMap<u64, Vec<PbVal>>) -> Option<Vec<u
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || ".-:".contains(*c))
                 .collect();
-            let out = tokio::time::timeout(
-                Duration::from_secs(6),
-                tokio::process::Command::new("ping")
-                    .args(["-c", "1", "-W", "3", &host])
-                    .output(),
-            )
-            .await;
-            match out {
-                Ok(Ok(o)) => {
+            let mut cmd = tokio::process::Command::new("ping");
+            cmd.args(["-c", "1", "-W", "3", &host]);
+            match run_cmd_output(cmd, 6).await {
+                Some(o) => {
                     let stdout = String::from_utf8_lossy(&o.stdout).to_string();
                     let ms = stdout
                         .split("time=")
@@ -1032,7 +1049,7 @@ async fn run_task(app: Arc<App>, task: HashMap<u64, Vec<PbVal>>) -> Option<Vec<u
                         o.status.success(),
                     ))
                 }
-                _ => Some(task_result(id, typ, 0.0, "ping failed", false)),
+                None => Some(task_result(id, typ, 0.0, "ping failed", false)),
             }
         }
         7 => None, // 重报 Host：由心跳周期覆盖，不回结果
@@ -1089,7 +1106,10 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     }
     let dead = Arc::new(AtomicBool::new(false));
     let fail_notify = Arc::new(Notify::new());
-    let mut sub_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let _conn_guard = AbortOnDrop(vec![conn_task]);
+    let mut sub_tasks = AbortOnDrop(Vec::new());
+    // 任务流派生的 run_task 句柄统一登记：会话结束整批取消，已完成的随手清掉防只增不删
+    let task_handles = Arc::new(Mutex::new(AbortOnDrop(Vec::new())));
 
     // 首报 Host
     nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message())
@@ -1117,7 +1137,7 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     {
         let dead2 = dead.clone();
         let notify2 = fail_notify.clone();
-        sub_tasks.push(tokio::spawn(async move {
+        sub_tasks.0.push(tokio::spawn(async move {
             let mut failed = false;
             match state_resp_fut.await {
                 Ok(resp) => {
@@ -1162,7 +1182,8 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
         let dead2 = dead.clone();
         let notify2 = fail_notify.clone();
         let task_stream2 = task_stream.clone();
-        sub_tasks.push(tokio::spawn(async move {
+        let task_handles2 = task_handles.clone();
+        sub_tasks.0.push(tokio::spawn(async move {
             match task_resp_fut.await {
                 Ok(resp) => {
                     let mut body = resp.into_body();
@@ -1172,14 +1193,22 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
                             Some(Ok(chunk)) => {
                                 let _ = body.flow_control().release_capacity(chunk.len());
                                 for m in parser.feed(&chunk) {
+                                    {
+                                        let mut hs = task_handles2.lock().unwrap();
+                                        hs.0.retain(|h| !h.is_finished());
+                                        if hs.0.len() >= 64 {
+                                            continue;
+                                        }
+                                    }
                                     let app3 = app2.clone();
                                     let ts = task_stream2.clone();
-                                    tokio::spawn(async move {
+                                    let h = tokio::spawn(async move {
                                         if let Some(result) = run_task(app3, pb_decode(&m)).await {
                                             let mut guard = ts.lock().unwrap();
                                             let _ = guard.send_data(grpc_frame(&result), false);
                                         }
                                     });
+                                    task_handles2.lock().unwrap().0.push(h);
                                 }
                             }
                             _ => break,
@@ -1244,10 +1273,10 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     .await;
 
     app.st.lock().unwrap().nezha_online = false;
-    for t in sub_tasks {
-        t.abort();
+    for h in task_handles.lock().unwrap().0.drain(..) {
+        h.abort();
     }
-    conn_task.abort();
+    // sub_tasks / conn_task 由 AbortOnDrop 守卫在函数退出时取消（含早退路径）
     result
 }
 
@@ -1452,7 +1481,7 @@ impl WsParser {
 
 enum SessionOut {
     Tcp(tokio::sync::mpsc::Sender<Vec<u8>>),
-    Udp(Arc<UdpSocket>, String, u16, bool), // socket, dest host, dest port, is_vless
+    Udp(Arc<UdpSocket>, String, u16, bool, tokio::task::JoinHandle<()>), // socket, dest, is_vless, recv task
 }
 async fn proxy_ws_session(
     app: Arc<App>,
@@ -1463,11 +1492,12 @@ async fn proxy_ws_session(
     early: Vec<u8>,
 ) {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut wh = write_half;
         while let Some(frame) = out_rx.recv().await {
-            if wh.write_all(&frame).await.is_err() {
-                break;
+            match tokio::time::timeout(Duration::from_secs(30), wh.write_all(&frame)).await {
+                Ok(Ok(())) => {}
+                _ => break,
             }
         }
         let _ = wh.shutdown().await;
@@ -1576,8 +1606,14 @@ async fn proxy_ws_session(
 
     if !early.is_empty() {
         if !handle_msg!(early) {
+            if let Some(SessionOut::Udp(_, _, _, _, h)) = out.take() {
+                h.abort();
+            }
+            drop(out);
             drop(out_tx);
-            let _ = writer.await;
+            if tokio::time::timeout(Duration::from_secs(5), &mut writer).await.is_err() {
+                writer.abort();
+            }
             return;
         }
     }
@@ -1617,9 +1653,14 @@ async fn proxy_ws_session(
         }
         let _ = &send;
     }
+    if let Some(SessionOut::Udp(_, _, _, _, h)) = out.take() {
+        h.abort();
+    }
     drop(out);
     drop(out_tx);
-    let _ = writer.await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut writer).await.is_err() {
+        writer.abort();
+    }
 }
 fn start_tcp(
     app: &Arc<App>,
@@ -1640,7 +1681,7 @@ fn start_tcp(
                     let _ = out_tx.try_send(ws_frame(2, &reply_head));
                 }
                 if !rest.is_empty() {
-                    let _ = wr.write_all(&rest).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(30), wr.write_all(&rest)).await;
                 }
                 let out_tx2 = out_tx.clone();
                 let reader = tokio::spawn(async move {
@@ -1657,8 +1698,9 @@ fn start_tcp(
                     }
                 });
                 while let Some(data) = rx.recv().await {
-                    if wr.write_all(&data).await.is_err() {
-                        break;
+                    match tokio::time::timeout(Duration::from_secs(30), wr.write_all(&data)).await {
+                        Ok(Ok(())) => {}
+                        _ => break,
                     }
                 }
                 reader.abort();
@@ -1684,7 +1726,7 @@ async fn start_udp(
     }
     let sock2 = sock.clone();
     let out_tx = out_tx.clone();
-    tokio::spawn(async move {
+    let recv_task = tokio::spawn(async move {
         let mut tmp = [0u8; 65535];
         loop {
             match tokio::time::timeout(Duration::from_secs(120), sock2.recv_from(&mut tmp)).await {
@@ -1710,11 +1752,11 @@ async fn start_udp(
             }
         }
     });
-    Some(SessionOut::Udp(sock, host, port, is_vless))
+    Some(SessionOut::Udp(sock, host, port, is_vless, recv_task))
 }
 async fn udp_feed(out: &Option<SessionOut>, buf: &mut Vec<u8>, payload: &[u8], is_vless: bool) {
     buf.extend_from_slice(payload);
-    if let Some(SessionOut::Udp(sock, host, port, _)) = out {
+    if let Some(SessionOut::Udp(sock, host, port, _, _)) = out {
         if is_vless {
             while buf.len() >= 2 {
                 let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;

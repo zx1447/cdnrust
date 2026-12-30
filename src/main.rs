@@ -2550,25 +2550,29 @@ fn is_private_ipv4(ip: &str) -> bool {
     }
     o[0] == 10 || o[0] == 127 || o[0] == 0 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
 }
-async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
-    let mut host = app.st.lock().unwrap().public_ip.clone();
-    if host.is_empty() || is_private_ipv4(&host) {
-        let ip = fetch_public_ip().await;
-        if !ip.is_empty() {
-            app.st.lock().unwrap().public_ip = ip.clone();
-            host = ip;
-        }
+async fn sentinel_http_check(scheme: &str, host: &str, port: u16) -> Result<(), String> {
+    // 单路检查：200 + 面板关键词（代理面板/节点面板双认）才算可达。
+    let url = format!("{}://{}:{}/panel", scheme, host, port);
+    if scheme == "https" {
+        let fut = https_get(&url, 65536);
+        return match tokio::time::timeout(Duration::from_secs(8), fut).await {
+            Ok(Ok((status, _h, body))) => {
+                let text = String::from_utf8_lossy(&body);
+                if status == 200 && (text.contains("代理面板") || text.contains("节点面板")) {
+                    Ok(())
+                } else {
+                    Err(format!("HTTP {} 关键词不符", status))
+                }
+            }
+            Ok(Err(e)) => Err(format!("连接失败: {}", e)),
+            Err(_) => Err("连接超时".to_string()),
+        };
     }
-    let (target, view) = if !host.is_empty() && !is_private_ipv4(&host) {
-        (host, "外网")
-    } else {
-        ("127.0.0.1".to_string(), "本地")
-    };
-    let port = app.cfg.mux_port;
+    let target = host.to_string();
     let fut = async {
         let mut sock = TcpStream::connect((target.as_str(), port)).await?;
         let req = format!(
-            "GET /panel HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+            "GET /panel HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
             target, port
         );
         sock.write_all(req.as_bytes()).await?;
@@ -2592,26 +2596,104 @@ async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
         Ok(Ok(buf)) => {
             let text = String::from_utf8_lossy(&buf);
             let status_ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200");
-            if status_ok && text.contains("代理面板") {
-                (true, String::new())
+            if status_ok && (text.contains("代理面板") || text.contains("节点面板")) {
+                Ok(())
             } else {
                 let code = text.split_whitespace().nth(1).unwrap_or("?");
-                (
-                    false,
-                    format!(
-                        "{}HTTP {}@{}:{}{}",
-                        view,
-                        code,
-                        target,
-                        port,
-                        if text.contains("Bad Gateway") { " (Bad Gateway)" } else { "" }
-                    ),
-                )
+                Err(format!(
+                    "HTTP {}{}",
+                    code,
+                    if text.contains("Bad Gateway") { " (Bad Gateway)" } else { " 关键词不符" }
+                ))
             }
         }
-        Ok(Err(e)) => (false, format!("{}连接失败({}:{}): {}", view, target, port, e)),
-        Err(_) => (false, format!("{}连接超时({}:{})", view, target, port)),
+        Ok(Err(e)) => Err(format!("连接失败: {}", e)),
+        Err(_) => Err("连接超时".to_string()),
     }
+}
+async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
+    // 多路检查：PUBLIC_HOST 优先，其次公网IP:muxPort；任一路通即判可达。
+    // 带协议按协议查；裸域名既查 https 443（反代域名）也查 http:muxPort（分配域名）。
+    let port = app.cfg.mux_port;
+    let mut targets: Vec<(String, String, u16)> = Vec::new();
+    let mut add = |scheme: &str, host: &str, tport: u16, targets: &mut Vec<(String, String, u16)>| {
+        if host.is_empty() {
+            return;
+        }
+        let item = (scheme.to_string(), host.to_string(), tport);
+        if !targets.contains(&item) {
+            targets.push(item);
+        }
+    };
+    let raw0 = app.cfg.public_host.trim().to_string();
+    if !raw0.is_empty() {
+        let (scheme, rest) = if let Some(r) = raw0.strip_prefix("https://") {
+            ("https", r.to_string())
+        } else if let Some(r) = raw0.strip_prefix("http://") {
+            ("http", r.to_string())
+        } else {
+            ("", raw0.clone())
+        };
+        let raw = rest.split('/').next().unwrap_or("").to_string();
+        let (host, pport) = if raw.starts_with('[') {
+            match raw.find(']') {
+                Some(end) => {
+                    let h = raw[1..end].to_string();
+                    let p = raw[end + 1..]
+                        .strip_prefix(':')
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    (h, p)
+                }
+                None => (raw.clone(), 0),
+            }
+        } else if raw.matches(':').count() == 1 {
+            let mut it = raw.splitn(2, ':');
+            let h = it.next().unwrap_or("").to_string();
+            let p = it.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+            (h, p)
+        } else {
+            (raw.clone(), 0)
+        };
+        if !host.is_empty() {
+            if !scheme.is_empty() {
+                add(scheme, &host, if pport > 0 { pport } else if scheme == "https" { 443 } else { port }, &mut targets);
+            } else if pport > 0 {
+                add("http", &host, pport, &mut targets);
+            } else if host.chars().any(|c| c.is_ascii_alphabetic()) {
+                add("https", &host, 443, &mut targets);
+                add("http", &host, port, &mut targets);
+            } else {
+                add("http", &host, port, &mut targets);
+            }
+        }
+    }
+    let mut host = app.st.lock().unwrap().public_ip.clone();
+    if host.is_empty() || is_private_ipv4(&host) {
+        let ip = fetch_public_ip().await;
+        if !ip.is_empty() {
+            app.st.lock().unwrap().public_ip = ip.clone();
+            host = ip;
+        }
+    }
+    if !host.is_empty() && !is_private_ipv4(&host) {
+        add("http", &host, port, &mut targets);
+    }
+    if targets.is_empty() {
+        // 拿不到公网地址时退回本地检查（至少确认面板进程活着）
+        return match sentinel_http_check("http", "127.0.0.1", port).await {
+            Ok(()) => (true, "本地127.0.0.1".to_string()),
+            Err(e) => (false, format!("本地连接失败(127.0.0.1:{}): {}", port, e)),
+        };
+    }
+    let mut details: Vec<String> = Vec::new();
+    for (scheme, thost, tport) in &targets {
+        match sentinel_http_check(scheme, thost, *tport).await {
+            Ok(()) => return (true, format!("{}://{}:{}/panel", scheme, thost, tport)),
+            Err(e) => details.push(format!("{}://{}:{}/panel {}", scheme, thost, tport, e)),
+        }
+    }
+    (false, details.join("; "))
 }
 fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
     let dir = Path::new("node_modules/.cache");

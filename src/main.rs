@@ -2,7 +2,8 @@
 // 行为与 cdnnzdailijs（全 JS 版）对齐：单端口分流、代理默认关、直连默认、
 // UUID 按公网 IP 派生、控制台静默、面板哨兵自动临时隧道。
 // 环境变量：NZ_SERVER / NZ_CLIENT_SECRET / NZ_UUID / NZ_TLS / NZ_REPORT_DELAY /
-//   NZ_DISABLE_COMMAND / NZ_ROTATE_SEC / PROXY_UUID / PANEL_PASSWORD / PROXY=on|off / PUBLIC_HOST /
+//   NZ_DISABLE_COMMAND / NZ_ROTATE_SEC / PROXY_UUID / PANEL_PASSWORD / PANEL_PATH(默认/pk) /
+//   PROXY=on|off / PUBLIC_HOST /
 //   ALLOCATED_PORT|SERVER_PORT|PORT / INDEX_INTERNAL_PORT / PANEL_WATCH=off
 mod config;
 
@@ -29,6 +30,29 @@ fn decode_parts(parts: &[&str]) -> String {
         .map(|b| String::from_utf8_lossy(&b).to_string())
         .unwrap_or_default()
 }
+// 面板路径单源变量（同 JS PX.panelPath）：PANEL_PATH 环境变量，默认 /pk；
+// 面板路由与哨兵检查都跟随它，/api/pk/* 接口路径不变。
+fn normalize_panel_path(raw: &str) -> String {
+    let mut p = raw.trim().to_string();
+    if p.is_empty() {
+        return "/pk".to_string();
+    }
+    if !p.starts_with('/') {
+        p = format!("/{}", p);
+    }
+    while p.len() > 1 && p.ends_with('/') {
+        p.pop();
+    }
+    // 根路径会遮住首页、/api/pk* 与接口冲突、空白/?/# 不是合法路径：回退默认
+    if p == "/"
+        || p == "/api/pk"
+        || p.starts_with("/api/pk/")
+        || p.chars().any(|c| c.is_whitespace() || c == '?' || c == '#')
+    {
+        return "/pk".to_string();
+    }
+    p
+}
 struct Cfg {
     nz_server: String,
     nz_secret: String,
@@ -38,6 +62,7 @@ struct Cfg {
     nz_rotate_secs: u64,
     disable_command: bool,
     panel_password: String,
+    panel_path: String,
     proxy_on: bool,
     mux_port: u16,
     diary_port: u16,
@@ -68,13 +93,14 @@ impl Cfg {
             nz_delay: env_or("NZ_REPORT_DELAY", "4").parse::<u64>().unwrap_or(4).max(1),
             // 未显式设 NZ_REPORT_DELAY 时默认 4~7 秒随机上报防齐发；显式设置固定按变量
             nz_delay_random: std::env::var("NZ_REPORT_DELAY").map(|v| v.is_empty()).unwrap_or(true),
-            // 连接轮换接力（躲 CF 约 60 秒掐长流，与 JS 版同口径）；0=关
-            nz_rotate_secs: env_or("NZ_ROTATE_SEC", "50").parse::<u64>().unwrap_or(50),
+            // 连接轮换接力；默认 0 关（长连接+PING 保活，断了才重连），NZ_ROTATE_SEC>0 才轮换
+            nz_rotate_secs: env_or("NZ_ROTATE_SEC", "0").parse::<u64>().unwrap_or(0), // 默认不轮换：长连接断了才重连
             disable_command: matches!(
                 env_or("NZ_DISABLE_COMMAND", "").to_lowercase().as_str(),
                 "1" | "true" | "yes"
             ),
             panel_password: env_or("PANEL_PASSWORD", "1715"),
+            panel_path: normalize_panel_path(&env_or("PANEL_PATH", "/pk")),
             proxy_on: matches!(
                 env_or("PROXY", "").to_lowercase().as_str(),
                 "on" | "1" | "true" | "yes"
@@ -101,6 +127,7 @@ struct State {
     uuid: String,
     node_id: String,
     public_ip: String,
+    seen_host: String, // 访问请求 Host 头记忆（同 JS pxState.seenHost），哨兵自动域名一路
     nezha_online: bool,
     nezha_uuid: String,
     nz_enabled: bool,
@@ -397,9 +424,14 @@ async fn https_get(url: &str, max_body: usize) -> Result<(u16, HashMap<String, S
         let mut stream = tls_connect(&host, port, &[b"http/1.1"])
             .await
             .map_err(|e| e.to_string())?;
+        let host_hdr = if host.contains(':') {
+            format!("[{}]", host)
+        } else {
+            host.clone()
+        };
         let req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: cdnrust\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            path, host
+            path, host_hdr
         );
         stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
         let mut raw: Vec<u8> = Vec::new();
@@ -477,9 +509,22 @@ fn parse_url(url: &str) -> Option<(String, u16, String)> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(443)),
-        None => (hostport.to_string(), 443),
+    let (host, port) = if hostport.starts_with('[') {
+        match hostport.find(']') {
+            Some(end) => {
+                let p = hostport[end + 1..]
+                    .strip_prefix(':')
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(443);
+                (hostport[1..end].to_string(), p)
+            }
+            None => (hostport.to_string(), 443),
+        }
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().unwrap_or(443)),
+            None => (hostport.to_string(), 443),
+        }
     };
     Some((host, port, path.to_string()))
 }
@@ -1155,23 +1200,26 @@ async fn nz_connect_bundle(
     // 建连：TLS 走 rustls ALPN h2；明文 h2c 直连
     let mut send: H2Send;
     let conn_task: tokio::task::JoinHandle<()>;
+    let mut ping_pong: Option<h2::PingPong>;
     if app.cfg.nz_tls {
         let stream = tls_connect(host, port, &[b"h2"])
             .await
             .map_err(|e| format!("tls {}", e))?;
-        let (s, conn) = h2::client::handshake(stream)
+        let (s, mut conn) = h2::client::handshake(stream)
             .await
             .map_err(|e| format!("h2 handshake {}", e))?;
         send = s;
+        ping_pong = conn.ping_pong();
         conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
     } else {
         let stream = tcp_connect(host, port).await.map_err(|e| e.to_string())?;
-        let (s, conn) = h2::client::handshake(stream)
+        let (s, mut conn) = h2::client::handshake(stream)
             .await
             .map_err(|e| format!("h2 handshake {}", e))?;
         send = s;
+        ping_pong = conn.ping_pong();
         conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1287,6 +1335,27 @@ async fn nz_connect_bundle(
     if !nz_wait_receipt(&receipts, 1, 10, &dead).await {
         return Err("state receipt timeout".into());
     }
+    // h2 PING 保活（25s）：防 CF/反代掐长连接；失败判死走 1~3s 重连
+    {
+        let dead3 = dead.clone();
+        let notify3 = fail_notify.clone();
+        sub_tasks.0.push(tokio::spawn(async move {
+            if let Some(mut pp) = ping_pong {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(25)).await;
+                    if dead3.load(Ordering::SeqCst) { break; }
+                    match tokio::time::timeout(Duration::from_secs(10), pp.ping(h2::Ping::opaque())).await {
+                        Ok(Ok(_)) => {}
+                        _ => {
+                            dead3.store(true, Ordering::SeqCst);
+                            notify3.notify_waiters();
+                            break;
+                        }
+                    }
+                }
+            }
+        }));
+    }
     Ok(NzBundle {
         send,
         _conn: conn_guard,
@@ -1361,7 +1430,7 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     // 建束时已发首包并确认 Receipt，下一包等一个上报间隔（默认 4~7 秒随机）
     let state_sleep = tokio::time::sleep(Duration::from_millis(next_delay_ms(delay, delay_random)));
     tokio::pin!(state_sleep);
-    // 轮换：默认 50 秒先建新束确认再断旧（NZ_ROTATE_SEC=0 关）
+    // 轮换：默认关；NZ_ROTATE_SEC>0 时先建新束确认再断旧
     let rotate_secs = app.cfg.nz_rotate_secs;
     let rotate_sleep = tokio::time::sleep(Duration::from_secs(if rotate_secs > 0 {
         rotate_secs
@@ -2196,9 +2265,10 @@ fn write_access(app: &App) {
     };
     let st = app.st.lock().unwrap();
     let content = format!(
-        "panel: http://{}:{}/panel\nmode: {}\ntunnel: {}\nnode: {}\nnezha: {}\n",
+        "panel: http://{}:{}{}\nmode: {}\ntunnel: {}\nnode: {}\nnezha: {}\n",
         if st.public_ip.is_empty() { "127.0.0.1" } else { &st.public_ip },
         app.cfg.mux_port,
+        app.cfg.panel_path,
         st.mode,
         if st.tunnel_url.is_empty() {
             String::new()
@@ -2226,7 +2296,7 @@ fn json_escape(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-const PANEL_HTML: &str = r#"<!doctype html><html lang=zh translate=no><head><meta charset=utf-8><meta name=google content=notranslate><meta name=viewport content='width=device-width,initial-scale=1'><title>代理面板</title><style>body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}.card{max-width:640px;margin:40px auto;background:#141a26;border:1px solid #232c3d;border-radius:14px;padding:24px}input,select,button{width:100%;box-sizing:border-box;margin:8px 0;padding:11px;border-radius:9px;border:1px solid #2b3650;background:#0f1420;color:#e6e6e6}button{background:linear-gradient(180deg,#2f6bf0,#1d4ed8);border:0;cursor:pointer;color:#fff;font-size:15px;box-shadow:0 4px 0 #173a8a,0 6px 14px rgba(0,0,0,.45);transition:all .08s ease}button:hover{filter:brightness(1.12)}button:active{transform:translateY(3px);box-shadow:0 1px 0 #173a8a,inset 0 3px 8px rgba(0,0,0,.55)}button.stop{background:linear-gradient(180deg,#4b5563,#374151);box-shadow:0 4px 0 #1f2937,0 6px 14px rgba(0,0,0,.45)}button.stop:active{box-shadow:0 1px 0 #1f2937,inset 0 3px 8px rgba(0,0,0,.55)}textarea{width:100%;height:90px;background:#0f1420;color:#9fd3a8;border:1px solid #2b3650;border-radius:9px;padding:10px;box-sizing:border-box}.badge{display:inline-block;padding:2px 10px;border-radius:99px;background:#14532d;color:#bbf7d0;font-size:13px}.badge.off{background:#450a0a;color:#fecaca}small{color:#8b93a7;word-break:break-all}</style></head><body><div class=card><h2>代理面板 <span id=badge class='badge off'>未登录</span> <span id=nzbadge class='badge off'>哪吒离线</span></h2><div id=loginBox><input id=pw type=password placeholder=面板密码 onkeydown="if(event.key==='Enter')login()"><button onclick=login()>登录</button></div><div id=mainBox style=display:none><p><small id=info></small></p><select id=type><option value=vless>VLESS-WS</option><option value=trojan>Trojan-WS</option></select><select id=mode><option value=direct>直连模式</option><option value=tunnel>临时隧道模式</option></select><button onclick=deploy()>部署 / 刷新节点</button><button class=stop onclick=stopNode()>停止节点</button><button id=nzbtn class=stop onclick=toggleNz()>关闭哪吒</button><p><small>最近日志</small></p><textarea id=logs readonly style="height:120px"></textarea><p><small>节点链接（当前模式）</small></p><textarea id=link readonly></textarea><p><small id=sub></small></p></div></div><script>async function j(u,o){const r=await fetch(u,o);return r.json()}async function login(){const btn=event&&event.target;if(btn){btn.disabled=true;btn.textContent='登录中...'}try{const r=await j('/api/panel/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});if(r.ok){document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent='加载中';show()}else alert('密码错误')}catch(e){alert('登录失败: '+e.message)}finally{if(btn){btn.disabled=false;btn.textContent='登录'}}}async function show(){const s=await j('/api/panel/status');if(!s.authed){document.getElementById('badge').textContent='未登录';document.getElementById('badge').className='badge off';return}document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent=s.running?'节点运行中':'节点已停止';document.getElementById('badge').className='badge'+(s.running?'':' off');document.getElementById('nzbadge').textContent=s.nzEnabled===false?'哪吒已关':(s.nezhaOnline?'哪吒在线':'哪吒离线');document.getElementById('nzbtn').textContent=s.nzEnabled===false?'开启哪吒':'关闭哪吒';document.getElementById('nzbadge').className='badge'+(s.nezhaOnline?'':' off');document.getElementById('info').textContent='UUID: '+s.uuid+' · 协议: '+s.type+' · 模式: '+(!s.running?'未启动':s.mode==='tunnel'?'临时隧道':'直连')+(s.tunnelUrl?' · 隧道: https://'+s.tunnelUrl:'');document.getElementById('type').value=s.type;document.getElementById('mode').value=s.mode;document.getElementById('link').value=s.link||'';document.getElementById('logs').value=(s.logs||[]).join('\n');var lg=document.getElementById('logs');lg.scrollTop=lg.scrollHeight;document.getElementById('sub').textContent='订阅链接: '+location.origin+'/api/panel/subscription?token='+s.subToken}async function deploy(){document.getElementById('logs').value+='\n部署请求已发送，等待结果...';await j('/api/panel/deploy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:document.getElementById('type').value,mode:document.getElementById('mode').value})});show();setTimeout(show,3000)}async function stopNode(){await j('/api/panel/stop',{method:'POST'});show()}async function toggleNz(){await j('/api/panel/nezha-toggle',{method:'POST'});show();setTimeout(show,2500)}show();setInterval(show,5000);</script></body></html>"#;
+const PANEL_HTML: &str = r#"<!doctype html><html lang=zh translate=no><head><meta charset=utf-8><meta name=google content=notranslate><meta name=viewport content='width=device-width,initial-scale=1'><title>代理面板</title><style>body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}.card{max-width:640px;margin:40px auto;background:#141a26;border:1px solid #232c3d;border-radius:14px;padding:24px}input,select,button{width:100%;box-sizing:border-box;margin:8px 0;padding:11px;border-radius:9px;border:1px solid #2b3650;background:#0f1420;color:#e6e6e6}button{background:linear-gradient(180deg,#2f6bf0,#1d4ed8);border:0;cursor:pointer;color:#fff;font-size:15px;box-shadow:0 4px 0 #173a8a,0 6px 14px rgba(0,0,0,.45);transition:all .08s ease}button:hover{filter:brightness(1.12)}button:active{transform:translateY(3px);box-shadow:0 1px 0 #173a8a,inset 0 3px 8px rgba(0,0,0,.55)}button.stop{background:linear-gradient(180deg,#4b5563,#374151);box-shadow:0 4px 0 #1f2937,0 6px 14px rgba(0,0,0,.45)}button.stop:active{box-shadow:0 1px 0 #1f2937,inset 0 3px 8px rgba(0,0,0,.55)}textarea{width:100%;height:90px;background:#0f1420;color:#9fd3a8;border:1px solid #2b3650;border-radius:9px;padding:10px;box-sizing:border-box}.badge{display:inline-block;padding:2px 10px;border-radius:99px;background:#14532d;color:#bbf7d0;font-size:13px}.badge.off{background:#450a0a;color:#fecaca}small{color:#8b93a7;word-break:break-all}</style></head><body><div class=card><h2>代理面板 <span id=badge class='badge off'>未登录</span> <span id=nzbadge class='badge off'>哪吒离线</span></h2><div id=loginBox><input id=pw type=password placeholder=面板密码 onkeydown="if(event.key==='Enter')login()"><button onclick=login()>登录</button></div><div id=mainBox style=display:none><p><small id=info></small></p><select id=type><option value=vless>VLESS-WS</option><option value=trojan>Trojan-WS</option></select><select id=mode><option value=direct>直连模式</option><option value=tunnel>临时隧道模式</option></select><button onclick=deploy()>部署 / 刷新节点</button><button class=stop onclick=stopNode()>停止节点</button><button id=nzbtn class=stop onclick=toggleNz()>关闭哪吒</button><p><small>最近日志</small></p><textarea id=logs readonly style="height:120px"></textarea><p><small>节点链接（当前模式）</small></p><textarea id=link readonly></textarea><p><small id=sub></small></p></div></div><script>async function j(u,o){const r=await fetch(u,o);return r.json()}async function login(){const btn=event&&event.target;if(btn){btn.disabled=true;btn.textContent='登录中...'}try{const r=await j('/api/pk/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});if(r.ok){document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent='加载中';show()}else alert('密码错误')}catch(e){alert('登录失败: '+e.message)}finally{if(btn){btn.disabled=false;btn.textContent='登录'}}}async function show(){const s=await j('/api/pk/status');if(!s.authed){document.getElementById('badge').textContent='未登录';document.getElementById('badge').className='badge off';return}document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent=s.running?'节点运行中':'节点已停止';document.getElementById('badge').className='badge'+(s.running?'':' off');document.getElementById('nzbadge').textContent=s.nzEnabled===false?'哪吒已关':(s.nezhaOnline?'哪吒在线':'哪吒离线');document.getElementById('nzbtn').textContent=s.nzEnabled===false?'开启哪吒':'关闭哪吒';document.getElementById('nzbadge').className='badge'+(s.nezhaOnline?'':' off');document.getElementById('info').textContent='UUID: '+s.uuid+' · 协议: '+s.type+' · 模式: '+(!s.running?'未启动':s.mode==='tunnel'?'临时隧道':'直连')+(s.tunnelUrl?' · 隧道: https://'+s.tunnelUrl:'');document.getElementById('type').value=s.type;document.getElementById('mode').value=s.mode;document.getElementById('link').value=s.link||'';document.getElementById('logs').value=(s.logs||[]).join('\n');var lg=document.getElementById('logs');lg.scrollTop=lg.scrollHeight;document.getElementById('sub').textContent='订阅链接: '+location.origin+'/api/pk/subscription?token='+s.subToken}async function deploy(){document.getElementById('logs').value+='\n部署请求已发送，等待结果...';await j('/api/pk/deploy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:document.getElementById('type').value,mode:document.getElementById('mode').value})});show();setTimeout(show,3000)}async function stopNode(){await j('/api/pk/stop',{method:'POST'});show()}async function toggleNz(){await j('/api/pk/nezha-toggle',{method:'POST'});show();setTimeout(show,2500)}show();setInterval(show,5000);</script></body></html>"#;
 
 struct HttpReq {
     method: String,
@@ -2340,11 +2410,11 @@ fn is_authed(app: &App, req: &HttpReq) -> bool {
         .unwrap_or(false)
 }
 async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
-    if req.path == "/panel" {
+    if req.path == app.cfg.panel_path {
         send_resp(&mut sock, 200, "text/html; charset=utf-8", PANEL_HTML.as_bytes(), &[]).await;
         return;
     }
-    if req.path == "/api/panel/login" && req.method == "POST" {
+    if req.path == "/api/pk/login" && req.method == "POST" {
         read_body(&mut sock, &mut req).await;
         let fields = parse_json_strings(&String::from_utf8_lossy(&req.body));
         if fields.get("password").map(|p| p == &app.cfg.panel_password).unwrap_or(false) {
@@ -2355,7 +2425,7 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
         }
         return;
     }
-    if req.path == "/api/panel/subscription" {
+    if req.path == "/api/pk/subscription" {
         if !is_authed(&app, &req) && req.query.get("token") != Some(&sub_token(&app)) {
             send_resp(&mut sock, 401, "application/json", b"{\"ok\":false}", &[]).await;
             return;
@@ -2381,7 +2451,7 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
         return;
     }
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/panel/status") => {
+        ("GET", "/api/pk/status") => {
             let host = req.headers.get("host").cloned();
             let (running, typ, uuid, nz_online, nz_enabled, mode, tunnel_url, logs) = {
                 let st = app.st.lock().unwrap();
@@ -2417,7 +2487,7 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             );
             send_resp(&mut sock, 200, "application/json; charset=utf-8", body.as_bytes(), &[]).await;
         }
-        ("POST", "/api/panel/deploy") => {
+        ("POST", "/api/pk/deploy") => {
             read_body(&mut sock, &mut req).await;
             let fields = parse_json_strings(&String::from_utf8_lossy(&req.body));
             {
@@ -2465,7 +2535,7 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             );
             send_resp(&mut sock, 200, "application/json; charset=utf-8", body.as_bytes(), &[]).await;
         }
-        ("POST", "/api/panel/nezha-toggle") => {
+        ("POST", "/api/pk/nezha-toggle") => {
             read_body(&mut sock, &mut req).await;
             let (enabled, running) = {
                 let mut st = app.st.lock().unwrap();
@@ -2503,7 +2573,7 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
                 });
             }
         }
-        ("POST", "/api/panel/stop") => {
+        ("POST", "/api/pk/stop") => {
             read_body(&mut sock, &mut req).await;
             app.st.lock().unwrap().running = false;
             stop_tunnel(&app);
@@ -2592,7 +2662,10 @@ async fn handle_conn(app: Arc<App>, mut sock: TcpStream) {
         proxy_ws_session(app, kind.unwrap().to_string(), rd, wr, req.rest, early).await;
         return;
     }
-    if req.path == "/panel" || req.path.starts_with("/api/panel/") {
+    if let Some(h) = req.headers.get("host") {
+        app.st.lock().unwrap().seen_host = h.to_lowercase();
+    }
+    if req.path == app.cfg.panel_path || req.path.starts_with("/api/pk/") {
         handle_panel(app, sock, req).await;
         return;
     }
@@ -2707,20 +2780,209 @@ async fn mux_server(app: Arc<App>) {
 }
 
 // ---------------- 面板哨兵 ----------------
+// 同 JS 口径（pxAutoDomainRaws/pxAddHostRoutes/pxSentinelTargets）：
+// 检查路线顺序 手填 PUBLIC_HOST（优先）> 自动域名（平台环境变量、访问 Host 头）
+// > 公网IP:分配端口；任一路「域名/IP:端口 + 实际面板路径」可达即判通，不起隧道。
 fn is_private_ipv4(ip: &str) -> bool {
-    if ip.contains(':') {
-        return false;
+    // pxIsPrivateIP：空/含冒号（IPv6）/非四段都算内网，不作外网检查目标
+    if ip.is_empty() || ip.contains(':') {
+        return true;
     }
-    let o: Vec<u64> = ip.split('.').filter_map(|s| s.parse().ok()).collect();
+    let o: Vec<&str> = ip.split('.').collect();
     if o.len() != 4 {
         return true;
     }
-    o[0] == 10 || o[0] == 127 || o[0] == 0 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254)
+    let (a, b) = match (o[0].parse::<u64>(), o[1].parse::<u64>()) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return false, // JS parseInt 得 NaN 时各比较均为 false
+    };
+    a == 10 || a == 127 || a == 0 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
-async fn sentinel_http_check(scheme: &str, host: &str, port: u16) -> Result<(), String> {
+fn auto_domain_raws() -> Vec<String> {
+    // pxAutoDomainRaws：平台环境变量自动域名（不用手填 PUBLIC_HOST）
+    let mut out: Vec<String> = Vec::new();
+    for k in [
+        "RENDER_EXTERNAL_URL",
+        "RAILWAY_PUBLIC_DOMAIN",
+        "RAILWAY_STATIC_URL",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+        "VERCEL_URL",
+        "CF_PAGES_URL",
+        "DEPLOY_PRIME_URL",
+        "REPLIT_DEV_DOMAIN",
+        "SPACE_HOST",
+        "KOYEB_PUBLIC_DOMAIN",
+        "PUBLIC_URL",
+        "EXTERNAL_URL",
+        "APP_URL",
+        "SITE_URL",
+        "BASE_URL",
+        "DOMAIN",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            if !v.is_empty() {
+                out.push(v);
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("FLY_APP_NAME") {
+        if !v.is_empty() {
+            out.push(format!("{}.fly.dev", v));
+        }
+    }
+    if let Ok(v) = std::env::var("HEROKU_APP_NAME") {
+        if !v.is_empty() {
+            out.push(format!("{}.herokuapp.com", v));
+        }
+    }
+    if let Ok(v) = std::env::var("PROJECT_DOMAIN") {
+        if !v.is_empty() {
+            out.push(format!("{}.glitch.me", v));
+        }
+    }
+    out
+}
+fn add_sentinel_target(targets: &mut Vec<(String, String, u16)>, scheme: &str, host: &str, port: u16) {
+    if host.is_empty() || port == 0 {
+        return;
+    }
+    let item = (scheme.to_string(), host.to_string(), port);
+    if !targets.contains(&item) {
+        targets.push(item);
+    }
+}
+fn js_parse_port(s: &str) -> u16 {
+    // JS parseInt：取前导数字；超 u16 的端口该路必失败，按无端口处理
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match digits.parse::<u32>() {
+        Ok(v) if (1..=65535).contains(&v) => v as u16,
+        _ => 0,
+    }
+}
+fn add_host_routes(targets: &mut Vec<(String, String, u16)>, raw_in: &str, mux_port: u16) {
+    // pxAddHostRoutes：带协议按协议；裸域名 https:443 + http:分配端口；
+    // 域名:端口 https:443 + http:该端口；IP http:分配端口（或自带端口）。
+    let mut raw = raw_in.trim().to_string();
+    if raw.is_empty() {
+        return;
+    }
+    let lower = raw.to_lowercase();
+    let mut scheme = "";
+    if lower.starts_with("https://") {
+        scheme = "https";
+        raw = raw[8..].to_string();
+    } else if lower.starts_with("http://") {
+        scheme = "http";
+        raw = raw[7..].to_string();
+    }
+    raw = raw
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let mut host = raw.clone();
+    let mut port: u16 = 0;
+    if raw.starts_with('[') {
+        if let Some(end) = raw.find(']') {
+            if end > 0 {
+                host = raw[1..end].to_string();
+                let rest = &raw[end + 1..];
+                if let Some(p) = rest.strip_prefix(':') {
+                    port = js_parse_port(p);
+                }
+            }
+        }
+    } else if raw.matches(':').count() == 1 {
+        let mut it = raw.splitn(2, ':');
+        host = it.next().unwrap_or("").to_string();
+        port = js_parse_port(it.next().unwrap_or(""));
+    }
+    host = host.to_lowercase();
+    if host.is_empty() || host == "localhost" {
+        return;
+    }
+    let has_alpha = host.chars().any(|c| c.is_ascii_alphabetic());
+    if !scheme.is_empty() {
+        add_sentinel_target(
+            targets,
+            scheme,
+            &host,
+            if port > 0 {
+                port
+            } else if scheme == "https" {
+                443
+            } else {
+                mux_port
+            },
+        );
+    } else if port > 0 {
+        if has_alpha {
+            add_sentinel_target(targets, "https", &host, 443);
+        }
+        add_sentinel_target(targets, "http", &host, port);
+    } else if has_alpha {
+        add_sentinel_target(targets, "https", &host, 443);
+        add_sentinel_target(targets, "http", &host, mux_port);
+    } else {
+        add_sentinel_target(targets, "http", &host, mux_port);
+    }
+}
+fn add_seen_host_routes(targets: &mut Vec<(String, String, u16)>, seen: &str, mux_port: u16) {
+    // pxAddSeenHostRoutes：访问 Host 头记住的域名/IP:端口；内网 IP/localhost 跳过防误判
+    let host = seen
+        .trim()
+        .to_lowercase()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let bare = if host.starts_with('[') {
+        match host.find(']') {
+            Some(end) => host[1..end].to_string(),
+            None => return,
+        }
+    } else {
+        host.split(':').next().unwrap_or("").to_string()
+    };
+    if bare.is_empty() || bare == "localhost" {
+        return;
+    }
+    if !bare.chars().any(|c| c.is_ascii_alphabetic()) && is_private_ipv4(&bare) {
+        return;
+    }
+    add_host_routes(targets, &host, mux_port);
+}
+fn sentinel_targets(app: &App, public_ip: &str) -> Vec<(String, String, u16)> {
+    // pxSentinelTargets：PUBLIC_HOST > 平台环境变量 > 访问 Host 头 > 公网IP:分配端口
+    let mut targets: Vec<(String, String, u16)> = Vec::new();
+    add_host_routes(&mut targets, &app.cfg.public_host, app.cfg.mux_port);
+    for raw in auto_domain_raws() {
+        add_host_routes(&mut targets, &raw, app.cfg.mux_port);
+    }
+    let seen = app.st.lock().unwrap().seen_host.clone();
+    add_seen_host_routes(&mut targets, &seen, app.cfg.mux_port);
+    if !public_ip.is_empty() && !is_private_ipv4(public_ip) {
+        add_sentinel_target(&mut targets, "http", public_ip, app.cfg.mux_port);
+    }
+    targets
+}
+async fn sentinel_http_check(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    panel_path: &str,
+) -> Result<(), String> {
     // 单路检查：200 + 面板关键词（代理面板/节点面板双认）才算可达。
-    let url = format!("{}://{}:{}/panel", scheme, host, port);
     if scheme == "https" {
+        let host_part = if host.contains(':') {
+            format!("[{}]", host)
+        } else {
+            host.to_string()
+        };
+        let url = format!("{}://{}:{}{}", scheme, host_part, port, panel_path);
         let fut = https_get(&url, 65536);
         return match tokio::time::timeout(Duration::from_secs(8), fut).await {
             Ok(Ok((status, _h, body))) => {
@@ -2736,11 +2998,17 @@ async fn sentinel_http_check(scheme: &str, host: &str, port: u16) -> Result<(), 
         };
     }
     let target = host.to_string();
+    let path = panel_path.to_string();
     let fut = async {
         let mut sock = TcpStream::connect((target.as_str(), port)).await?;
+        let host_hdr = if target.contains(':') {
+            format!("[{}]:{}", target, port)
+        } else {
+            format!("{}:{}", target, port)
+        };
         let req = format!(
-            "GET /panel HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
-            target, port
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n",
+            path, host_hdr
         );
         sock.write_all(req.as_bytes()).await?;
         let mut buf: Vec<u8> = Vec::new();
@@ -2778,63 +3046,9 @@ async fn sentinel_http_check(scheme: &str, host: &str, port: u16) -> Result<(), 
         Err(_) => Err("连接超时".to_string()),
     }
 }
-async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
-    // 多路检查：PUBLIC_HOST 优先，其次公网IP:muxPort；任一路通即判可达。
-    // 带协议按协议查；裸域名既查 https 443（反代域名）也查 http:muxPort（分配域名）。
-    let port = app.cfg.mux_port;
-    let mut targets: Vec<(String, String, u16)> = Vec::new();
-    let mut add = |scheme: &str, host: &str, tport: u16, targets: &mut Vec<(String, String, u16)>| {
-        if host.is_empty() {
-            return;
-        }
-        let item = (scheme.to_string(), host.to_string(), tport);
-        if !targets.contains(&item) {
-            targets.push(item);
-        }
-    };
-    let raw0 = app.cfg.public_host.trim().to_string();
-    if !raw0.is_empty() {
-        let (scheme, rest) = if let Some(r) = raw0.strip_prefix("https://") {
-            ("https", r.to_string())
-        } else if let Some(r) = raw0.strip_prefix("http://") {
-            ("http", r.to_string())
-        } else {
-            ("", raw0.clone())
-        };
-        let raw = rest.split('/').next().unwrap_or("").to_string();
-        let (host, pport) = if raw.starts_with('[') {
-            match raw.find(']') {
-                Some(end) => {
-                    let h = raw[1..end].to_string();
-                    let p = raw[end + 1..]
-                        .strip_prefix(':')
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .unwrap_or(0);
-                    (h, p)
-                }
-                None => (raw.clone(), 0),
-            }
-        } else if raw.matches(':').count() == 1 {
-            let mut it = raw.splitn(2, ':');
-            let h = it.next().unwrap_or("").to_string();
-            let p = it.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-            (h, p)
-        } else {
-            (raw.clone(), 0)
-        };
-        if !host.is_empty() {
-            if !scheme.is_empty() {
-                add(scheme, &host, if pport > 0 { pport } else if scheme == "https" { 443 } else { port }, &mut targets);
-            } else if pport > 0 {
-                add("http", &host, pport, &mut targets);
-            } else if host.chars().any(|c| c.is_ascii_alphabetic()) {
-                add("https", &host, 443, &mut targets);
-                add("http", &host, port, &mut targets);
-            } else {
-                add("http", &host, port, &mut targets);
-            }
-        }
-    }
+async fn check_panel_alive(app: &Arc<App>) -> (Option<bool>, String) {
+    // pxSentinelCheck：无检查目标返回 None 跳过本轮（不误判可达、也不计数开隧道）；
+    // 任一路通即 Some(true)，全不通 Some(false) 且 detail 带每路目标+失败原因。
     let mut host = app.st.lock().unwrap().public_ip.clone();
     if host.is_empty() || is_private_ipv4(&host) {
         let ip = fetch_public_ip().await;
@@ -2843,24 +3057,26 @@ async fn check_panel_alive(app: &Arc<App>) -> (bool, String) {
             host = ip;
         }
     }
-    if !host.is_empty() && !is_private_ipv4(&host) {
-        add("http", &host, port, &mut targets);
-    }
+    let targets = sentinel_targets(app, &host);
     if targets.is_empty() {
-        // 拿不到公网地址时退回本地检查（至少确认面板进程活着）
-        return match sentinel_http_check("http", "127.0.0.1", port).await {
-            Ok(()) => (true, "本地127.0.0.1".to_string()),
-            Err(e) => (false, format!("本地连接失败(127.0.0.1:{}): {}", port, e)),
-        };
+        return (None, "无 PUBLIC_HOST 且无公网 IP".to_string());
     }
     let mut details: Vec<String> = Vec::new();
     for (scheme, thost, tport) in &targets {
-        match sentinel_http_check(scheme, thost, *tport).await {
-            Ok(()) => return (true, format!("{}://{}:{}/panel", scheme, thost, tport)),
-            Err(e) => details.push(format!("{}://{}:{}/panel {}", scheme, thost, tport, e)),
+        match sentinel_http_check(scheme, thost, *tport, &app.cfg.panel_path).await {
+            Ok(()) => {
+                return (
+                    Some(true),
+                    format!("{}://{}:{}{}", scheme, thost, tport, app.cfg.panel_path),
+                )
+            }
+            Err(e) => details.push(format!(
+                "{}://{}:{}{} {}",
+                scheme, thost, tport, app.cfg.panel_path, e
+            )),
         }
     }
-    (false, details.join("; "))
+    (Some(false), details.join("; "))
 }
 fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
     let dir = Path::new("node_modules/.cache");
@@ -2878,9 +3094,10 @@ fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
         format!("ok: {}", ok),
         format!("panelCheck: {}", detail),
         format!(
-            "panel: http://{}:{}/panel",
+            "panel: http://{}:{}{}",
             if st.public_ip.is_empty() { "127.0.0.1" } else { &st.public_ip },
-            app.cfg.mux_port
+            app.cfg.mux_port,
+            app.cfg.panel_path
         ),
     ];
     if !st.tunnel_url.is_empty() {
@@ -2891,12 +3108,12 @@ fn write_argo_doc(app: &App, stage: &str, ok: bool, detail: &str) {
     }
     if !st.tunnel_url.is_empty() {
         lines.push(format!(
-            "订阅链接: https://{}/api/panel/subscription",
+            "订阅链接: https://{}/api/pk/subscription",
             st.tunnel_url
         ));
     } else if !st.public_ip.is_empty() {
         lines.push(format!(
-            "订阅链接: http://{}:{}/api/panel/subscription",
+            "订阅链接: http://{}:{}/api/pk/subscription",
             st.public_ip, app.cfg.mux_port
         ));
     }
@@ -2943,7 +3160,9 @@ async fn sentinel_loop(app: Arc<App>) {
             last_deploy = Some(std::time::Instant::now());
         }
         let (ok, detail) = check_panel_alive(&app).await;
-        if ok {
+        if ok.is_none() {
+            app.log(&format!("哨兵：无检查目标（{}），跳过本轮", detail));
+        } else if ok == Some(true) {
             if !last_ok {
                 app.log("外网已能访问面板，哨兵待命");
                 write_argo_doc(&app, "panel-recovered", true, "外网可达");
@@ -3005,6 +3224,7 @@ async fn main() {
             uuid: String::new(),
             node_id: String::new(),
             public_ip: String::new(),
+            seen_host: String::new(),
             nezha_online: false,
             nezha_uuid: String::new(),
             nz_enabled: true,

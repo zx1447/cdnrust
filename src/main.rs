@@ -1339,7 +1339,15 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
         (st.nezha_uuid.clone(), st.public_ip.clone())
     };
     app.log_throttled("nz-online", 60, &format!("online uuid={} ip={}", online_uuid, online_ip));
-    nz_report_geoip(&app, &mut bundle.send, &authority).await;
+    // GeoIP 后台报：公网 IP 未知时要外查（最长 8 秒），不能堵住状态上报循环
+    {
+        let app_g = app.clone();
+        let mut send_g = bundle.send.clone();
+        let authority_g = authority.clone();
+        tokio::spawn(async move {
+            nz_report_geoip(&app_g, &mut send_g, &authority_g).await;
+        });
+    }
 
     let delay = app.cfg.nz_delay;
     let delay_random = app.cfg.nz_delay_random;
@@ -1416,7 +1424,12 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
                 let _ = nz_unary(&app, &mut bundle.send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message()).await;
             }
             _ = geo_tick.tick() => {
-                nz_report_geoip(&app, &mut bundle.send, &authority).await;
+                let app_g = app.clone();
+                let mut send_g = bundle.send.clone();
+                let authority_g = authority.clone();
+                tokio::spawn(async move {
+                    nz_report_geoip(&app_g, &mut send_g, &authority_g).await;
+                });
             }
         }
     };

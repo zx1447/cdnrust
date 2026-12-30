@@ -2,7 +2,7 @@
 // 行为与 cdnnzdailijs（全 JS 版）对齐：单端口分流、代理默认关、直连默认、
 // UUID 按公网 IP 派生、控制台静默、面板哨兵自动临时隧道。
 // 环境变量：NZ_SERVER / NZ_CLIENT_SECRET / NZ_UUID / NZ_TLS / NZ_REPORT_DELAY /
-//   NZ_DISABLE_COMMAND / PROXY_UUID / PANEL_PASSWORD / PROXY=on|off / PUBLIC_HOST /
+//   NZ_DISABLE_COMMAND / NZ_ROTATE_SEC / PROXY_UUID / PANEL_PASSWORD / PROXY=on|off / PUBLIC_HOST /
 //   ALLOCATED_PORT|SERVER_PORT|PORT / INDEX_INTERNAL_PORT / PANEL_WATCH=off
 mod config;
 
@@ -35,6 +35,7 @@ struct Cfg {
     nz_tls: bool,
     nz_delay: u64,
     nz_delay_random: bool,
+    nz_rotate_secs: u64,
     disable_command: bool,
     panel_password: String,
     proxy_on: bool,
@@ -67,6 +68,8 @@ impl Cfg {
             nz_delay: env_or("NZ_REPORT_DELAY", "4").parse::<u64>().unwrap_or(4).max(1),
             // 未显式设 NZ_REPORT_DELAY 时默认 4~7 秒随机上报防齐发；显式设置固定按变量
             nz_delay_random: std::env::var("NZ_REPORT_DELAY").map(|v| v.is_empty()).unwrap_or(true),
+            // 连接轮换接力（躲 CF 约 60 秒掐长流，与 JS 版同口径）；0=关
+            nz_rotate_secs: env_or("NZ_ROTATE_SEC", "50").parse::<u64>().unwrap_or(50),
             disable_command: matches!(
                 env_or("NZ_DISABLE_COMMAND", "").to_lowercase().as_str(),
                 "1" | "true" | "yes"
@@ -103,6 +106,7 @@ struct State {
     nz_enabled: bool,
     nz_handle: Option<tokio::task::JoinHandle<()>>,
     logs: Vec<String>,
+    log_throttle: HashMap<String, (u64, u32)>,
 }
 struct App {
     cfg: Cfg,
@@ -125,6 +129,29 @@ impl App {
         st.logs.push(s);
         if st.logs.len() > 100 {
             st.logs.remove(0);
+        }
+    }
+    // 同类日志节流：窗口内只记首条，下一条带被压条数（防断线/轮换刷屏落盘）
+    fn log_throttled(&self, key: &str, window_secs: u64, line: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let suppressed = {
+            let mut st = self.st.lock().unwrap();
+            let e = st.log_throttle.entry(key.to_string()).or_insert((0, 0));
+            if e.0 != 0 && now.saturating_sub(e.0) < window_secs {
+                e.1 += 1;
+                return;
+            }
+            let n = e.1;
+            *e = (now, 0);
+            n
+        };
+        if suppressed > 0 {
+            self.log(&format!("{} (+{} suppressed)", line, suppressed));
+        } else {
+            self.log(line);
         }
     }
 }
@@ -233,6 +260,14 @@ fn hmac_sha256_hex(key: &str, msg: &str) -> String {
     let inner = Sha256::digest([ipad.as_slice(), msg.as_bytes()].concat());
     let outer = Sha256::digest([opad.as_slice(), inner.as_slice()].concat());
     outer.iter().map(|b| format!("{:02x}", b)).collect()
+}
+fn rand_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut buf);
+    }
+    u64::from_le_bytes(buf)
 }
 fn rand_hex(n: usize) -> String {
     let mut buf = vec![0u8; n];
@@ -853,6 +888,17 @@ async fn nz_unary(
         let (resp_fut, mut stream) = sender.send_request(req, false).map_err(|e| e.to_string())?;
         stream.send_data(grpc_frame(&msg), true).map_err(|e| e.to_string())?;
         let resp = resp_fut.await.map_err(|e| e.to_string())?;
+        // 面板 502/503/504（CF/反代错误页）不是 gRPC 成功：必须查状态，
+        // 否则空 body 会被当上报成功，退避与轮换确认全失真
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(format!("{} http {}", path, status));
+        }
+        if let Some(gs) = resp.headers().get("grpc-status").and_then(|v| v.to_str().ok()) {
+            if gs != "0" {
+                return Err(format!("{} grpc-status={}", path, gs));
+            }
+        }
         let mut body = resp.into_body();
         let mut parser = GrpcParser::new();
         let mut out = HashMap::new();
@@ -878,7 +924,7 @@ async fn nz_unary(
         }
         Ok(out)
     };
-    tokio::time::timeout(Duration::from_secs(20), fut)
+    tokio::time::timeout(Duration::from_secs(10), fut)
         .await
         .map_err(|_| format!("{} timeout", path))?
 }
@@ -904,7 +950,7 @@ async fn nz_report_geoip(app: &Arc<App>, send: &mut H2Send, authority: &str) {
     if let Ok(resp) = nz_unary(app, send, authority, "/proto.NezhaService/ReportGeoIP", msg).await {
         let cc = pb_text(&resp, 3);
         if !cc.is_empty() {
-            app.log(&format!("geoip country={}", cc));
+            app.log_throttled("nz-geoip", 3600, &format!("geoip country={}", cc));
         }
     }
 }
@@ -1071,23 +1117,46 @@ async fn run_task(app: Arc<App>, task: HashMap<u64, Vec<PbVal>>) -> Option<Vec<u
     }
 }
 
-async fn nz_session(app: Arc<App>) -> Result<(), String> {
-    let authority = app
-        .cfg
-        .nz_server
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_string();
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(if app.cfg.nz_tls { 443 } else { 80 })),
-        None => (authority.clone(), if app.cfg.nz_tls { 443 } else { 80 }),
-    };
+// 一条探针连接束：h2 连接 + 任务流 + 状态流。轮换接力时先建新束、
+// 首个状态上报拿到面板 Receipt 确认成功后才 retire 旧束（与 JS 版同口径）。
+struct NzBundle {
+    send: H2Send,
+    _conn: AbortOnDrop,
+    _subs: AbortOnDrop,
+    state_stream: h2::SendStream<Bytes>,
+    task_handles: Arc<Mutex<AbortOnDrop>>,
+    dead: Arc<AtomicBool>,
+    fail_notify: Arc<Notify>,
+    receipts: Arc<AtomicU64>,
+}
+
+async fn nz_wait_receipt(receipts: &Arc<AtomicU64>, target: u64, secs: u64, dead: &AtomicBool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        if receipts.load(Ordering::SeqCst) >= target {
+            return true;
+        }
+        if dead.load(Ordering::SeqCst) {
+            return false;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return receipts.load(Ordering::SeqCst) >= target;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn nz_connect_bundle(
+    app: &Arc<App>,
+    authority: &str,
+    host: &str,
+    port: u16,
+) -> Result<NzBundle, String> {
     // 建连：TLS 走 rustls ALPN h2；明文 h2c 直连
     let mut send: H2Send;
     let conn_task: tokio::task::JoinHandle<()>;
     if app.cfg.nz_tls {
-        let stream = tls_connect(&host, port, &[b"h2"])
+        let stream = tls_connect(host, port, &[b"h2"])
             .await
             .map_err(|e| format!("tls {}", e))?;
         let (s, conn) = h2::client::handshake(stream)
@@ -1098,7 +1167,7 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
             let _ = conn.await;
         });
     } else {
-        let stream = tcp_connect(&host, port).await.map_err(|e| e.to_string())?;
+        let stream = tcp_connect(host, port).await.map_err(|e| e.to_string())?;
         let (s, conn) = h2::client::handshake(stream)
             .await
             .map_err(|e| format!("h2 handshake {}", e))?;
@@ -1109,74 +1178,23 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     }
     let dead = Arc::new(AtomicBool::new(false));
     let fail_notify = Arc::new(Notify::new());
-    let _conn_guard = AbortOnDrop(vec![conn_task]);
+    let receipts = Arc::new(AtomicU64::new(0));
+    let conn_guard = AbortOnDrop(vec![conn_task]);
     let mut sub_tasks = AbortOnDrop(Vec::new());
-    // 任务流派生的 run_task 句柄统一登记：会话结束整批取消，已完成的随手清掉防只增不删
+    // 任务流派生的 run_task 句柄统一登记：束 retire 时等其跑完再断（见 nz_retire）
     let task_handles = Arc::new(Mutex::new(AbortOnDrop(Vec::new())));
 
-    // 首报 Host
-    nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message())
+    // 首报 Host（失败=未上线；504/超时在此被 nz_unary 查出，不假成功）
+    nz_unary(app, &mut send, authority, "/proto.NezhaService/ReportSystemInfo2", host_message())
         .await
         .map_err(|e| format!("initial report failed: {}", e))?;
-    {
-        let mut st = app.st.lock().unwrap();
-        st.nezha_online = true;
-    }
-    let (online_uuid, online_ip) = {
-        let st = app.st.lock().unwrap();
-        (st.nezha_uuid.clone(), st.public_ip.clone())
-    };
-    app.log(&format!("online uuid={} ip={}", online_uuid, online_ip));
-    nz_report_geoip(&app, &mut send, &authority).await;
 
-    // 状态流
-    let (state_resp_fut, mut state_stream) = {
-        let mut sender = send.clone();
-        sender = sender.ready().await.map_err(|e| e.to_string())?;
-        sender
-            .send_request(nz_request(&app, &authority, "/proto.NezhaService/ReportSystemState"), false)
-            .map_err(|e| e.to_string())?
-    };
-    {
-        let dead2 = dead.clone();
-        let notify2 = fail_notify.clone();
-        sub_tasks.0.push(tokio::spawn(async move {
-            let mut failed = false;
-            match state_resp_fut.await {
-                Ok(resp) => {
-                    let mut body = resp.into_body();
-                    loop {
-                        match body.data().await {
-                            Some(Ok(chunk)) => {
-                                let _ = body.flow_control().release_capacity(chunk.len());
-                            }
-                            Some(Err(_)) => {
-                                failed = true;
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                    if let Ok(Some(trailers)) = body.trailers().await {
-                        let status = trailers.get("grpc-status").and_then(|v| v.to_str().ok()).unwrap_or("");
-                        if !status.is_empty() && status != "0" {
-                            failed = true;
-                        }
-                    }
-                }
-                Err(_) => failed = true,
-            }
-            let _ = failed;
-            dead2.store(true, Ordering::SeqCst);
-            notify2.notify_waiters();
-        }));
-    }
-    // 任务流
+    // 任务流（官方顺序：RequestTask 在状态流之前）
     let (task_resp_fut, task_stream) = {
         let mut sender = send.clone();
         sender = sender.ready().await.map_err(|e| e.to_string())?;
         sender
-            .send_request(nz_request(&app, &authority, "/proto.NezhaService/RequestTask"), false)
+            .send_request(nz_request(app, authority, "/proto.NezhaService/RequestTask"), false)
             .map_err(|e| e.to_string())?
     };
     let task_stream = Arc::new(Mutex::new(task_stream));
@@ -1188,7 +1206,7 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
         let task_handles2 = task_handles.clone();
         sub_tasks.0.push(tokio::spawn(async move {
             match task_resp_fut.await {
-                Ok(resp) => {
+                Ok(resp) if resp.status().as_u16() == 200 => {
                     let mut body = resp.into_body();
                     let mut parser = GrpcParser::new();
                     loop {
@@ -1218,77 +1236,194 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
                         }
                     }
                 }
-                Err(_) => {}
+                _ => {}
             }
             dead2.store(true, Ordering::SeqCst);
             notify2.notify_waiters();
         }));
     }
+    // 状态流：面板每收一包回一个 Receipt，计数供上报确认/轮换确认
+    let (state_resp_fut, mut state_stream) = {
+        let mut sender = send.clone();
+        sender = sender.ready().await.map_err(|e| e.to_string())?;
+        sender
+            .send_request(nz_request(app, authority, "/proto.NezhaService/ReportSystemState"), false)
+            .map_err(|e| e.to_string())?
+    };
+    {
+        let dead2 = dead.clone();
+        let notify2 = fail_notify.clone();
+        let receipts2 = receipts.clone();
+        sub_tasks.0.push(tokio::spawn(async move {
+            match state_resp_fut.await {
+                Ok(resp) if resp.status().as_u16() == 200 => {
+                    let mut body = resp.into_body();
+                    let mut parser = GrpcParser::new();
+                    loop {
+                        match body.data().await {
+                            Some(Ok(chunk)) => {
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                for _m in parser.feed(&chunk) {
+                                    receipts2.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let Ok(Some(trailers)) = body.trailers().await {
+                        let _ = trailers;
+                    }
+                }
+                _ => {}
+            }
+            dead2.store(true, Ordering::SeqCst);
+            notify2.notify_waiters();
+        }));
+    }
+    // 首包状态 + 等 Receipt：确认新束真上报成功，轮换时才允许断旧束
+    state_stream
+        .send_data(grpc_frame(&state_message()), false)
+        .map_err(|e| format!("state write {}", e))?;
+    if !nz_wait_receipt(&receipts, 1, 10, &dead).await {
+        return Err("state receipt timeout".into());
+    }
+    Ok(NzBundle {
+        send,
+        _conn: conn_guard,
+        _subs: sub_tasks,
+        state_stream,
+        task_handles,
+        dead,
+        fail_notify,
+        receipts,
+    })
+}
+
+// retire 旧束：先半关状态流（不再上报），等在飞任务跑完（结果还要走旧任务流
+// 回面板，命令也不被轮换腰斩）再整束 drop 断连；宽限 90 秒封顶，
+// 期间探针被关则立即断。Rust 无终端/文件管理 IOStream，无需 JS 那样等 IO。
+fn nz_retire(app: Arc<App>, mut old: NzBundle) {
+    let _ = old.state_stream.send_data(Bytes::new(), true);
+    tokio::spawn(async move {
+        for _ in 0..180 {
+            let busy = {
+                let mut hs = old.task_handles.lock().unwrap();
+                hs.0.retain(|h| !h.is_finished());
+                !hs.0.is_empty()
+            };
+            if !busy || !app.st.lock().unwrap().nz_enabled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        drop(old);
+    });
+}
+
+async fn nz_session(app: Arc<App>) -> Result<(), String> {
+    let authority = app
+        .cfg
+        .nz_server
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(if app.cfg.nz_tls { 443 } else { 80 })),
+        None => (authority.clone(), if app.cfg.nz_tls { 443 } else { 80 }),
+    };
+    let mut bundle = nz_connect_bundle(&app, &authority, &host, port).await?;
+    app.st.lock().unwrap().nezha_online = true;
+    let (online_uuid, online_ip) = {
+        let st = app.st.lock().unwrap();
+        (st.nezha_uuid.clone(), st.public_ip.clone())
+    };
+    app.log_throttled("nz-online", 60, &format!("online uuid={} ip={}", online_uuid, online_ip));
+    nz_report_geoip(&app, &mut bundle.send, &authority).await;
 
     let delay = app.cfg.nz_delay;
     let delay_random = app.cfg.nz_delay_random;
-    // 首报立即发，之后默认 4~7 秒随机（显式 NZ_REPORT_DELAY 则固定）
-    let state_sleep = tokio::time::sleep(Duration::from_millis(0));
+    let next_delay_ms = |delay: u64, random: bool| -> u64 {
+        if random {
+            4000 + rand_u64() % 3000
+        } else {
+            delay * 1000
+        }
+    };
+    // 建束时已发首包并确认 Receipt，下一包等一个上报间隔（默认 4~7 秒随机）
+    let state_sleep = tokio::time::sleep(Duration::from_millis(next_delay_ms(delay, delay_random)));
     tokio::pin!(state_sleep);
-    let mut hb_tick = tokio::time::interval(Duration::from_secs(45));
+    // 轮换：默认 50 秒先建新束确认再断旧（NZ_ROTATE_SEC=0 关）
+    let rotate_secs = app.cfg.nz_rotate_secs;
+    let rotate_sleep = tokio::time::sleep(Duration::from_secs(if rotate_secs > 0 {
+        rotate_secs
+    } else {
+        86400
+    }));
+    tokio::pin!(rotate_sleep);
+    // Host 全量只在建束/轮换时报 + 每 600 秒补报；GeoIP 1800 秒。
+    // 不再有 45 秒心跳 unary：状态 Receipt 等待本身就是应用层存活确认。
     let mut info_tick = tokio::time::interval(Duration::from_secs(600));
     let mut geo_tick = tokio::time::interval(Duration::from_secs(1800));
-    // 跳过 interval 首拍的立即触发（心跳/info/geo）
-    hb_tick.tick().await;
     info_tick.tick().await;
     geo_tick.tick().await;
-    let info_once = tokio::time::sleep(Duration::from_secs(30));
-    tokio::pin!(info_once);
-    let mut info_once_done = false;
+    let mut cur_notify = bundle.fail_notify.clone();
 
-    let result: Result<(), String> = async {
-        loop {
-            if dead.load(Ordering::SeqCst) {
-                return Err("stream closed".into());
+    let result: Result<(), String> = 'outer: loop {
+        if bundle.dead.load(Ordering::SeqCst) {
+            break Err("stream closed".into());
+        }
+        tokio::select! {
+            _ = cur_notify.notified() => {
+                break Err("stream closed".into());
             }
-            tokio::select! {
-                _ = fail_notify.notified() => {
-                    return Err("stream closed".into());
+            _ = &mut state_sleep => {
+                let target = bundle.receipts.load(Ordering::SeqCst) + 1;
+                if let Err(e) = bundle.state_stream.send_data(grpc_frame(&state_message()), false) {
+                    break Err(format!("state write {}", e));
                 }
-                _ = &mut state_sleep => {
-                    state_stream
-                        .send_data(grpc_frame(&state_message()), false)
-                        .map_err(|e| format!("state write {}", e))?;
-                    app.st.lock().unwrap().nezha_online = true;
-                    let next_ms = if delay_random {
-                        4000 + (u64::from_str_radix(&rand_hex(2), 16).unwrap_or(0) % 3000)
-                    } else {
-                        delay * 1000
-                    };
-                    state_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(next_ms));
+                // 等面板 Receipt 才算上报成功（官方口径）；15 秒无回执判死重连，
+                // 不对着已掐/504 的连接盲发
+                if !nz_wait_receipt(&bundle.receipts, target, 15, &bundle.dead).await {
+                    break Err("state receipt timeout".into());
                 }
-                _ = hb_tick.tick() => {
-                    // 应用层心跳：h2 ping 只测 CF 边缘，必须等面板 trailers
-                    nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message())
-                        .await
-                        .map_err(|e| format!("heartbeat {}", e))?;
-                    app.st.lock().unwrap().nezha_online = true;
+                app.st.lock().unwrap().nezha_online = true;
+                state_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(next_delay_ms(delay, delay_random)));
+            }
+            _ = &mut rotate_sleep, if rotate_secs > 0 => {
+                // 先建新束并确认首包 Receipt，成功才 retire 旧束；失败保留旧束
+                // 继续上报，20 秒后再试轮换（旧束真被掐则走断线重连）
+                match tokio::time::timeout(Duration::from_secs(12), nz_connect_bundle(&app, &authority, &host, port)).await {
+                    Ok(Ok(new_bundle)) => {
+                        let old = std::mem::replace(&mut bundle, new_bundle);
+                        cur_notify = bundle.fail_notify.clone();
+                        nz_retire(app.clone(), old);
+                        app.st.lock().unwrap().nezha_online = true;
+                        state_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(next_delay_ms(delay, delay_random)));
+                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(rotate_secs));
+                    }
+                    Ok(Err(e)) => {
+                        app.log_throttled("nz-rotate", 60, &format!("rotate failed, keep current: {}", e));
+                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
+                    }
+                    Err(_) => {
+                        app.log_throttled("nz-rotate", 60, "rotate timeout, keep current");
+                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
+                    }
                 }
-                _ = info_tick.tick() => {
-                    let _ = nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message()).await;
-                }
-                _ = geo_tick.tick() => {
-                    nz_report_geoip(&app, &mut send, &authority).await;
-                }
-                _ = &mut info_once, if !info_once_done => {
-                    info_once_done = true;
-                    let _ = nz_unary(&app, &mut send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message()).await;
-                }
+            }
+            _ = info_tick.tick() => {
+                let _ = nz_unary(&app, &mut bundle.send, &authority, "/proto.NezhaService/ReportSystemInfo2", host_message()).await;
+            }
+            _ = geo_tick.tick() => {
+                nz_report_geoip(&app, &mut bundle.send, &authority).await;
             }
         }
-    }
-    .await;
+    };
 
     app.st.lock().unwrap().nezha_online = false;
-    for h in task_handles.lock().unwrap().0.drain(..) {
-        h.abort();
-    }
-    // sub_tasks / conn_task 由 AbortOnDrop 守卫在函数退出时取消（含早退路径）
+    // bundle 的 conn/subs/task 守卫随 drop 整批取消（含在飞任务）
+    drop(bundle);
     result
 }
 
@@ -1327,22 +1462,41 @@ async fn nezha_loop(app: Arc<App>) {
     }
     let uuid = resolve_nezha_uuid(&app).await;
     app.st.lock().unwrap().nezha_uuid = uuid;
-    let mut reconnects: u32 = 0;
+    let mut failures: u32 = 0;
     loop {
         if !app.st.lock().unwrap().nz_enabled {
             app.st.lock().unwrap().nezha_online = false;
             return;
         }
-        match nz_session(app.clone()).await {
-            Ok(()) => {}
-            Err(e) => {
-                app.log(&format!("disconnected: {}", e));
-            }
+        let started = tokio::time::Instant::now();
+        let err = match nz_session(app.clone()).await {
+            Ok(()) => "closed".to_string(),
+            Err(e) => e,
+        };
+        // 健康跑满 30 秒（轮换保活下正常会话远超此）后断线，失败计数清零：
+        // 首次重连 1~3 秒随机秒重连，不被历史失败拖到几十秒
+        if started.elapsed() >= Duration::from_secs(30) {
+            failures = 0;
         }
-        reconnects += 1;
-        let base = (3000.0 * 1.6f64.powi(reconnects.min(8) as i32)).min(60000.0);
-        let jitter = 0.7 + (rand_hex(2).parse::<u64>().unwrap_or(0) % 60) as f64 / 100.0;
-        tokio::time::sleep(Duration::from_millis((base * jitter) as u64)).await;
+        failures += 1;
+        app.log_throttled("nz-disconnected", 60, &format!("disconnected: {}", err));
+        // 面板 502/503/504/超时/UNAVAILABLE：面板侧故障，退避更狠不狂重试
+        let panel_fault = ["http 502", "http 503", "http 504", "timeout", "grpc-status=14"]
+            .iter()
+            .any(|k| err.contains(k));
+        let base_ms: u64 = if failures == 1 && !panel_fault {
+            1000 + rand_u64() % 2000
+        } else if panel_fault {
+            // 10s 起指数涨，封顶 60s
+            (10000u64 << (failures - 1).min(3)).min(60000)
+        } else {
+            // 3,6,12,24,45 秒指数退避封顶
+            (3000u64 << (failures - 2).min(4)).min(45000)
+        };
+        // ±30% 随机抖动防多探针齐重连，最终封顶 60 秒
+        let jitter_pct = 70 + rand_u64() % 61;
+        let wait_ms = (base_ms * jitter_pct / 100).min(60000).max(500);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
 }
 
@@ -2843,6 +2997,7 @@ async fn main() {
             nz_enabled: true,
             nz_handle: None,
             logs: Vec::new(),
+            log_throttle: HashMap::new(),
         }),
         writable,
     });

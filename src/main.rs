@@ -2200,7 +2200,22 @@ fn ws_path(app: &App) -> String {
 fn tj_path(app: &App) -> String {
     format!("/api/v2/tj/{}", app.st.lock().unwrap().node_id)
 }
+fn valid_pref_host(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && !h.contains("..")
+        && h.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && h.chars().last().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+fn pref_default() -> String {
+    let v = env_or("CF_PREF_HOST", "cn-cu-v4.cf.findping.net");
+    if valid_pref_host(&v) { v } else { "cn-cu-v4.cf.findping.net".into() }
+}
 fn node_link(app: &App, host_header: Option<&str>, force_mode: Option<&str>) -> String {
+    node_link_pref(app, host_header, force_mode, None)
+}
+fn node_link_pref(app: &App, host_header: Option<&str>, force_mode: Option<&str>, pref: Option<&str>) -> String {
     let st = app.st.lock().unwrap();
     let is_trojan = st.typ == "trojan";
     let path_raw = if is_trojan {
@@ -2232,11 +2247,15 @@ fn node_link(app: &App, host_header: Option<&str>, force_mode: Option<&str>) -> 
         (host, is_domain)
     };
     let port = if is_domain { 443 } else { app.cfg.mux_port };
+    // 优选只换连接地址，host/sni 仍是隧道/固定域名；非域名（直连 IP）不换
+    let pref_addr = if is_domain { pref.filter(|h| valid_pref_host(h)) } else { None };
+    let addr: &str = pref_addr.unwrap_or(&host);
+    let pref_suffix = if pref_addr.is_some() { "-pref" } else { "" };
     if is_trojan {
         format!(
-            "trojan://{}@{}:{}?security={}&type=ws{}&path={}#cdnrust-trojan",
+            "trojan://{}@{}:{}?security={}&type=ws{}&path={}#cdnrust-trojan{}",
             st.uuid,
-            host,
+            addr,
             port,
             if is_domain { "tls" } else { "none" },
             if is_domain {
@@ -2244,13 +2263,14 @@ fn node_link(app: &App, host_header: Option<&str>, force_mode: Option<&str>) -> 
             } else {
                 String::new()
             },
-            p
+            p,
+            pref_suffix
         )
     } else {
         format!(
-            "vless://{}@{}:{}?encryption=none&type=ws&security={}{}&path={}&fp=chrome&alpn=http%2F1.1#cdnrust-vless",
+            "vless://{}@{}:{}?encryption=none&type=ws&security={}{}&path={}&fp=chrome&alpn=http%2F1.1#cdnrust-vless{}",
             st.uuid,
-            host,
+            addr,
             port,
             if is_domain { "tls" } else { "none" },
             if is_domain {
@@ -2258,7 +2278,8 @@ fn node_link(app: &App, host_header: Option<&str>, force_mode: Option<&str>) -> 
             } else {
                 String::new()
             },
-            p
+            p,
+            pref_suffix
         )
     }
 }
@@ -2378,7 +2399,7 @@ fn json_escape(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
 }
-const PANEL_HTML: &str = r#"<!doctype html><html lang=zh translate=no><head><meta charset=utf-8><meta name=google content=notranslate><meta name=viewport content='width=device-width,initial-scale=1'><title>代理面板</title><style>body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}.card{max-width:640px;margin:40px auto;background:#141a26;border:1px solid #232c3d;border-radius:14px;padding:24px}input,select,button{width:100%;box-sizing:border-box;margin:8px 0;padding:11px;border-radius:9px;border:1px solid #2b3650;background:#0f1420;color:#e6e6e6}button{background:linear-gradient(180deg,#2f6bf0,#1d4ed8);border:0;cursor:pointer;color:#fff;font-size:15px;box-shadow:0 4px 0 #173a8a,0 6px 14px rgba(0,0,0,.45);transition:all .08s ease}button:hover{filter:brightness(1.12)}button:active{transform:translateY(3px);box-shadow:0 1px 0 #173a8a,inset 0 3px 8px rgba(0,0,0,.55)}button.stop{background:linear-gradient(180deg,#4b5563,#374151);box-shadow:0 4px 0 #1f2937,0 6px 14px rgba(0,0,0,.45)}button.stop:active{box-shadow:0 1px 0 #1f2937,inset 0 3px 8px rgba(0,0,0,.55)}textarea{width:100%;height:90px;background:#0f1420;color:#9fd3a8;border:1px solid #2b3650;border-radius:9px;padding:10px;box-sizing:border-box}.badge{display:inline-block;padding:2px 10px;border-radius:99px;background:#14532d;color:#bbf7d0;font-size:13px}.badge.off{background:#450a0a;color:#fecaca}small{color:#8b93a7;word-break:break-all}</style></head><body><div class=card><h2>代理面板 <span id=badge class='badge off'>未登录</span> <span id=nzbadge class='badge off'>哪吒离线</span></h2><div id=loginBox><input id=pw type=password placeholder=面板密码 onkeydown="if(event.key==='Enter')login()"><button onclick=login()>登录</button></div><div id=mainBox style=display:none><p><small id=info></small></p><select id=type><option value=vless>VLESS-WS</option><option value=trojan>Trojan-WS</option></select><select id=mode><option value=direct>直连模式</option><option value=tunnel>临时隧道模式</option></select><button onclick=deploy()>部署 / 刷新节点</button><button class=stop onclick=stopNode()>停止节点</button><button id=nzbtn class=stop onclick=toggleNz()>关闭哪吒</button><p><small>最近日志</small></p><textarea id=logs readonly style="height:120px"></textarea><p><small>节点链接（当前模式）</small></p><textarea id=link readonly></textarea><p><small id=sub></small></p></div></div><script>async function j(u,o){const r=await fetch(u,o);return r.json()}async function login(){const btn=event&&event.target;if(btn){btn.disabled=true;btn.textContent='登录中...'}try{const r=await j('/api/pk/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});if(r.ok){document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent='加载中';show()}else alert('密码错误')}catch(e){alert('登录失败: '+e.message)}finally{if(btn){btn.disabled=false;btn.textContent='登录'}}}async function show(){const s=await j('/api/pk/status');if(!s.authed){document.getElementById('badge').textContent='未登录';document.getElementById('badge').className='badge off';return}document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent=s.running?'节点运行中':'节点已停止';document.getElementById('badge').className='badge'+(s.running?'':' off');document.getElementById('nzbadge').textContent=s.nzEnabled===false?'哪吒已关':(s.nezhaOnline?'哪吒在线':'哪吒离线');document.getElementById('nzbtn').textContent=s.nzEnabled===false?'开启哪吒':'关闭哪吒';document.getElementById('nzbadge').className='badge'+(s.nezhaOnline?'':' off');document.getElementById('info').textContent='UUID: '+s.uuid+' · 协议: '+s.type+' · 模式: '+(!s.running?'未启动':s.mode==='tunnel'?'临时隧道':'直连')+(s.tunnelUrl?' · 隧道: https://'+s.tunnelUrl:'');document.getElementById('type').value=s.type;document.getElementById('mode').value=s.mode;document.getElementById('link').value=s.link||'';document.getElementById('logs').value=(s.logs||[]).join('\n');var lg=document.getElementById('logs');lg.scrollTop=lg.scrollHeight;document.getElementById('sub').textContent='订阅链接: '+location.origin+'/api/pk/subscription?token='+s.subToken}async function deploy(){document.getElementById('logs').value+='\n部署请求已发送，等待结果...';await j('/api/pk/deploy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:document.getElementById('type').value,mode:document.getElementById('mode').value})});show();setTimeout(show,3000)}async function stopNode(){await j('/api/pk/stop',{method:'POST'});show()}async function toggleNz(){await j('/api/pk/nezha-toggle',{method:'POST'});show();setTimeout(show,2500)}show();setInterval(show,5000);</script></body></html>"#;
+const PANEL_HTML: &str = r#"<!doctype html><html lang=zh translate=no><head><meta charset=utf-8><meta name=google content=notranslate><meta name=viewport content='width=device-width,initial-scale=1'><title>代理面板</title><style>body{background:#0b0e14;color:#e6e6e6;font-family:system-ui,sans-serif;margin:0;padding:24px}.card{max-width:640px;margin:40px auto;background:#141a26;border:1px solid #232c3d;border-radius:14px;padding:24px}input,select,button{width:100%;box-sizing:border-box;margin:8px 0;padding:11px;border-radius:9px;border:1px solid #2b3650;background:#0f1420;color:#e6e6e6}button{background:linear-gradient(180deg,#2f6bf0,#1d4ed8);border:0;cursor:pointer;color:#fff;font-size:15px;box-shadow:0 4px 0 #173a8a,0 6px 14px rgba(0,0,0,.45);transition:all .08s ease}button:hover{filter:brightness(1.12)}button:active{transform:translateY(3px);box-shadow:0 1px 0 #173a8a,inset 0 3px 8px rgba(0,0,0,.55)}button.stop{background:linear-gradient(180deg,#4b5563,#374151);box-shadow:0 4px 0 #1f2937,0 6px 14px rgba(0,0,0,.45)}button.stop:active{box-shadow:0 1px 0 #1f2937,inset 0 3px 8px rgba(0,0,0,.55)}textarea{width:100%;height:90px;background:#0f1420;color:#9fd3a8;border:1px solid #2b3650;border-radius:9px;padding:10px;box-sizing:border-box}.badge{display:inline-block;padding:2px 10px;border-radius:99px;background:#14532d;color:#bbf7d0;font-size:13px}.badge.off{background:#450a0a;color:#fecaca}small{color:#8b93a7;word-break:break-all}</style></head><body><div class=card><h2>代理面板 <span id=badge class='badge off'>未登录</span> <span id=nzbadge class='badge off'>哪吒离线</span></h2><div id=loginBox><input id=pw type=password placeholder=面板密码 onkeydown="if(event.key==='Enter')login()"><button onclick=login()>登录</button></div><div id=mainBox style=display:none><p><small id=info></small></p><select id=type><option value=vless>VLESS-WS</option><option value=trojan>Trojan-WS</option></select><select id=mode><option value=direct>直连模式</option><option value=tunnel>临时隧道模式</option></select><button onclick=deploy()>部署 / 刷新节点</button><button class=stop onclick=stopNode()>停止节点</button><button id=nzbtn class=stop onclick=toggleNz()>关闭哪吒</button><p><small>最近日志</small></p><textarea id=logs readonly style="height:120px"></textarea><p><small>订阅链接</small></p><textarea id=sub readonly></textarea><p><small>节点链接（当前模式）</small></p><button id=prefBtn class=stop onclick=togglePref()>优选</button><textarea id=link readonly></textarea></div></div><script>async function j(u,o){const r=await fetch(u,o);return r.json()}async function login(){const btn=event&&event.target;if(btn){btn.disabled=true;btn.textContent='登录中...'}try{const r=await j('/api/pk/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});if(r.ok){document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent='加载中';show()}else alert('密码错误')}catch(e){alert('登录失败: '+e.message)}finally{if(btn){btn.disabled=false;btn.textContent='登录'}}}async function show(){const s=await j('/api/pk/status');if(!s.authed){document.getElementById('badge').textContent='未登录';document.getElementById('badge').className='badge off';return}document.getElementById('loginBox').style.display='none';document.getElementById('mainBox').style.display='block';document.getElementById('badge').textContent=s.running?'节点运行中':'节点已停止';document.getElementById('badge').className='badge'+(s.running?'':' off');document.getElementById('nzbadge').textContent=s.nzEnabled===false?'哪吒已关':(s.nezhaOnline?'哪吒在线':'哪吒离线');document.getElementById('nzbtn').textContent=s.nzEnabled===false?'开启哪吒':'关闭哪吒';document.getElementById('nzbadge').className='badge'+(s.nezhaOnline?'':' off');document.getElementById('info').textContent='UUID: '+s.uuid+' · 协议: '+s.type+' · 模式: '+(!s.running?'未启动':s.mode==='tunnel'?'临时隧道':'直连')+(s.tunnelUrl?' · 隧道: https://'+s.tunnelUrl:'');document.getElementById('type').value=s.type;document.getElementById('mode').value=s.mode;window._s=s;document.getElementById('link').value=window._pref?prefLink():(s.link||'');if(!window._pref)document.getElementById('prefBtn').textContent='优选';document.getElementById('logs').value=(s.logs||[]).join('\n');var lg=document.getElementById('logs');lg.scrollTop=lg.scrollHeight;document.getElementById('sub').value=window._pref?subUrl():(location.origin+'/api/pk/subscription?token='+s.subToken)}function subUrl(){var s=window._s||{};return location.origin+'/api/pk/subscription?token='+s.subToken+(window._pref?'&pref='+encodeURIComponent(window._prefHost||'cn-cu-v4.cf.findping.net'):'')}function prefLink(){var s=window._s||{};var l=s.prefLink||s.link||'';if(window._prefHost&&l&&l!==s.link)l=l.replace(/@[^:\/]+:/,'@'+window._prefHost+':');return l}async function autoPref(){var cands=['cn-cu-v4.cf.findping.net','cn-all-v4.cf.findping.net','www.visa.cn','www.visa.com.tw','cf.090227.xyz'];var btn=document.getElementById('prefBtn');btn.textContent='优选检测中...';var best=null,bestMs=1e9;await Promise.all(cands.map(async function(h){var t0=performance.now();try{var c=new AbortController();setTimeout(function(){c.abort()},4000);await fetch('https://'+h+'/cdn-cgi/trace',{mode:'no-cors',cache:'no-store',signal:c.signal});var ms=performance.now()-t0;if(ms<bestMs){bestMs=ms;best=h}}catch(e){}}));if(best){window._prefHost=best;document.getElementById('link').value=prefLink();document.getElementById('sub').value=subUrl();btn.textContent='优选开 '+best+' '+Math.round(bestMs)+'ms（点关）'}else{window._prefHost=window._prefHost||'cn-cu-v4.cf.findping.net';document.getElementById('sub').value=subUrl();btn.textContent='优选开（点关）'}}function togglePref(){window._pref=!window._pref;var s=window._s||{};if(window._pref){document.getElementById('link').value=prefLink();document.getElementById('sub').value=subUrl();autoPref()}else{document.getElementById('link').value=s.link||'';document.getElementById('sub').value=location.origin+'/api/pk/subscription?token='+s.subToken;document.getElementById('prefBtn').textContent='优选'}}async function deploy(){document.getElementById('logs').value+='\n部署请求已发送，等待结果...';await j('/api/pk/deploy',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:document.getElementById('type').value,mode:document.getElementById('mode').value})});show();setTimeout(show,3000)}async function stopNode(){await j('/api/pk/stop',{method:'POST'});show()}async function toggleNz(){await j('/api/pk/nezha-toggle',{method:'POST'});show();setTimeout(show,2500)}show();setInterval(show,5000);</script></body></html>"#;
 
 struct HttpReq {
     method: String,
@@ -2515,8 +2536,9 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
         // 订阅只含当前模式链接（模式互斥）
         let host = req.headers.get("host").cloned();
         let is_running = app.st.lock().unwrap().running;
+        let pref = req.query.get("pref").filter(|h| valid_pref_host(h)).cloned();
         let lines = if is_running {
-            node_link(&app, host.as_deref(), None)
+            node_link_pref(&app, host.as_deref(), None, pref.as_deref())
         } else {
             String::new()
         };
@@ -2553,9 +2575,15 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             } else {
                 String::new()
             };
+            let pref_def = pref_default();
+            let pref_link = if running {
+                node_link_pref(&app, host.as_deref(), None, Some(&pref_def))
+            } else {
+                String::new()
+            };
             let logs_json: Vec<String> = logs.iter().map(|l| format!("\"{}\"", json_escape(l))).collect();
             let body = format!(
-                "{{\"authed\":true,\"running\":{},\"type\":\"{}\",\"uuid\":\"{}\",\"nezhaOnline\":{},\"nzEnabled\":{},\"mode\":\"{}\",\"tunnelUrl\":\"{}\",\"link\":\"{}\",\"subToken\":\"{}\",\"logs\":[{}]}}",
+                "{{\"authed\":true,\"running\":{},\"type\":\"{}\",\"uuid\":\"{}\",\"nezhaOnline\":{},\"nzEnabled\":{},\"mode\":\"{}\",\"tunnelUrl\":\"{}\",\"link\":\"{}\",\"prefLink\":\"{}\",\"subToken\":\"{}\",\"logs\":[{}]}}",
                 running,
                 typ,
                 uuid,
@@ -2564,6 +2592,7 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
                 mode,
                 tunnel_url,
                 json_escape(&link),
+                json_escape(&pref_link),
                 sub_token(&app),
                 logs_json.join(",")
             );

@@ -547,10 +547,78 @@ fn parse_url(url: &str) -> Option<(String, u16, String)> {
     Some((host, port, path.to_string()))
 }
 async fn fetch_public_ip() -> String {
-    match tokio::time::timeout(Duration::from_secs(8), https_get("https://api.ipify.org", 256)).await {
-        Ok(Ok((200, _, body))) => String::from_utf8_lossy(&body).trim().to_string(),
-        _ => String::new(),
+    for url in [
+        "https://api.ipify.org",
+        "https://api64.ipify.org",
+        "https://ifconfig.me/ip",
+        "https://icanhazip.com",
+        "https://checkip.amazonaws.com",
+    ] {
+        if let Ok(Ok((200, _, body))) =
+            tokio::time::timeout(Duration::from_secs(5), https_get(url, 256)).await
+        {
+            let ip = String::from_utf8_lossy(&body)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if !ip.is_empty() && !is_private_ipv4(&ip) {
+                return ip;
+            }
+        }
     }
+    String::new()
+}
+fn blog_host(raw: &str) -> String {
+    let mut host = raw.trim().to_string();
+    for scheme in ["https://", "http://"] {
+        if host.to_lowercase().starts_with(scheme) {
+            host = host[scheme.len()..].to_string();
+            break;
+        }
+    }
+    host = host.split('/').next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+    if host.starts_with('[') {
+        if let Some(end) = host.find(']') {
+            host = host[1..end].to_string();
+        }
+    } else if host.matches(':').count() == 1 {
+        host = host.split(':').next().unwrap_or("").to_string();
+    }
+    if host.is_empty() || host == "localhost" {
+        return String::new();
+    }
+    if !host.chars().any(|c| c.is_ascii_alphabetic()) && is_private_ipv4(&host) {
+        return String::new(); // 内网 IP 不打印
+    }
+    host
+}
+fn print_blog(app: &Arc<App>, force: bool) {
+    if PRINTED_BLOG.load(Ordering::SeqCst) {
+        return;
+    }
+    // 只打印公网 IP:分配端口（或手填公网域名）；公网 IP 没查到先不打印，
+    // 等 fetch_public_ip 回来再打，绝不用内网 IP/127 凑数（force 兜底除外）。
+    let mut host = blog_host(&app.cfg.public_host);
+    if host.is_empty() {
+        host = blog_host(&env_or("SERVER_IP", ""));
+    }
+    if host.is_empty() {
+        host = blog_host(&env_or("P_SERVER_IP", ""));
+    }
+    if host.is_empty() {
+        host = blog_host(&app.st.lock().unwrap().public_ip.clone());
+    }
+    if host.is_empty() && !force {
+        return;
+    }
+    if PRINTED_BLOG.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if host.is_empty() {
+        host = "127.0.0.1".into();
+    }
+    println!("Blog address: http://{}:{}/", host, app.cfg.mux_port);
 }
 
 // ---------------- protobuf 手工编解码（与 JS 版同字段号） ----------------
@@ -3318,19 +3386,12 @@ async fn main() {
                 app2.st.lock().unwrap().public_ip = ip;
                 write_access(&app2);
             }
+            print_blog(&app2, true);
         });
     }
     save_settings(&app);
-    // 控制台静默，只打印一行 Blog address
-    if !PRINTED_BLOG.swap(true, Ordering::SeqCst) {
-        let host = if !app.cfg.public_host.is_empty() {
-            app.cfg.public_host.clone()
-        } else {
-            let ip = app.st.lock().unwrap().public_ip.clone();
-            if ip.is_empty() { "127.0.0.1".into() } else { ip }
-        };
-        println!("Blog address: http://{}:{}/", host, app.cfg.mux_port);
-    }
+    // 控制台静默，只打印一行 Blog address（公网 IP:分配端口；没查到等上面回调）
+    print_blog(&app, !ip_empty);
     let nz_enabled = !nz_marker_exists(&app);
     app.st.lock().unwrap().nz_enabled = nz_enabled;
     if nz_enabled {

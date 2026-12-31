@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bytes::Bytes;
 use sha1::{Digest as _, Sha1};
 use sha2::{Digest as _, Sha224, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,7 +132,8 @@ struct State {
     nezha_uuid: String,
     nz_enabled: bool,
     nz_handle: Option<tokio::task::JoinHandle<()>>,
-    logs: Vec<String>,
+    logs: VecDeque<String>, // 环形日志缓冲，上限 50（面板只看最近 20）
+    last_log: (String, u64), // 同文日志 60 秒去重
     log_throttle: HashMap<String, (u64, u32)>,
 }
 struct App {
@@ -142,20 +143,37 @@ struct App {
 }
 impl App {
     fn log(&self, line: &str) {
-        let s = format!("[{}] [cdnrust] {}", iso_now(), line);
-        // 日志落 nzbg（与 JS 版同路径），控制台静默
-        let f = Path::new("node_modules/.cache/nzbg");
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
+        // 日志精简：只记开始与错误；同文 60 秒内只记首条，单行截断 512。
+        let line: String = line.chars().take(512).collect();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        {
+            let mut st = self.st.lock().unwrap();
+            if st.last_log.0 == line && now.saturating_sub(st.last_log.1) < 60 {
+                return;
+            }
+            st.last_log = (line.clone(), now);
         }
-        if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+        let s = format!("[{}] [cdnrust] {}", iso_now(), line);
+        // 日志落 nzbg（与 JS 版同路径），控制台静默；目录只建一次
+        static LOG_DIR_ONCE: std::sync::Once = std::sync::Once::new();
+        LOG_DIR_ONCE.call_once(|| {
+            let _ = std::fs::create_dir_all("node_modules/.cache");
+        });
+        if let Ok(mut fh) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("node_modules/.cache/nzbg")
+        {
             use std::io::Write;
             let _ = writeln!(fh, "{}", s);
         }
         let mut st = self.st.lock().unwrap();
-        st.logs.push(s);
-        if st.logs.len() > 100 {
-            st.logs.remove(0);
+        st.logs.push_back(s);
+        while st.logs.len() > 50 {
+            st.logs.pop_front();
         }
     }
     // 同类日志节流：窗口内只记首条，下一条带被压条数（防断线/轮换刷屏落盘）
@@ -993,10 +1011,7 @@ async fn nz_report_geoip(app: &Arc<App>, send: &mut H2Send, authority: &str) {
     pb_bool(1, is6, &mut msg);
     pb_bytes(2, &ip_msg, &mut msg);
     if let Ok(resp) = nz_unary(app, send, authority, "/proto.NezhaService/ReportGeoIP", msg).await {
-        let cc = pb_text(&resp, 3);
-        if !cc.is_empty() {
-            app.log_throttled("nz-geoip", 3600, &format!("geoip country={}", cc));
-        }
+        let _cc = pb_text(&resp, 3); // 地区信息不记日志（只记开始与错误）
     }
 }
 
@@ -1954,7 +1969,7 @@ fn start_tcp(
                 reader.abort();
             }
             Err(e) => {
-                app.log(&format!("代理出站失败 {}:{} {}", host, port, e));
+                app.log_throttled("proxy-out", 60, &format!("代理出站失败 {}:{} {}", host, port, e));
             }
         }
     });
@@ -2097,8 +2112,7 @@ async fn start_tunnel_inner(app: Arc<App>) -> Result<String, String> {
 }
 fn stop_tunnel(app: &App) {
     if app.st.lock().unwrap().tunnel_pinned {
-        app.log("面板隧道由哨兵开启，保留不关");
-        return;
+        return; // 面板隧道由哨兵开启，保留不关
     }
     let handle = {
         let mut st = app.st.lock().unwrap();
@@ -2555,7 +2569,6 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
                     nezha_loop(app_nz).await;
                 });
                 app.st.lock().unwrap().nz_handle = Some(handle);
-                app.log("哪吒已开启");
                 send_resp(&mut sock, 200, "application/json", b"{\"ok\":true,\"nzEnabled\":true}", &[]).await;
             } else {
                 app.log("哪吒已关闭，重启回收内存（重启后不自动启动）");
@@ -2578,7 +2591,6 @@ async fn handle_panel(app: Arc<App>, mut sock: TcpStream, mut req: HttpReq) {
             app.st.lock().unwrap().running = false;
             stop_tunnel(&app);
             write_access(&app);
-            app.log("节点已停止（哪吒保留）");
             send_resp(&mut sock, 200, "application/json", b"{\"ok\":true}", &[]).await;
             if app.st.lock().unwrap().tunnel_pinned {
                 // 面板靠哨兵隧道进来：不自 exec，否则隧道断、面板失联
@@ -3140,6 +3152,33 @@ async fn sentinel_deploy(app: Arc<App>, detail: &str) {
         }
     }
     write_access(&app);
+    sentinel_reclaim(app.clone()); // 触发隧道后回收
+}
+// 内存回收：glibc 调 malloc_trim 把空闲 arena 还 OS；musl 静态版无此符号，
+// 大块缓冲靠 musl munmap 归还，小块留在分配器复用。IP 缓存
+// （public_ip）保留不回收，避免重复查 IP/UUID 漂移。
+fn reclaim_memory(app: &App) {
+    {
+        let mut st = app.st.lock().unwrap();
+        if st.logs.capacity() > 64 {
+            st.logs.shrink_to_fit();
+        }
+        if st.log_throttle.capacity() > 64 {
+            st.log_throttle.shrink_to_fit();
+        }
+    }
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+fn sentinel_reclaim(app: Arc<App>) {
+    // 哨兵结束回收 + 延迟 5 秒补一轮（等检查/隧道临时缓冲释放完）
+    reclaim_memory(&app);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        reclaim_memory(&app);
+    });
 }
 async fn sentinel_loop(app: Arc<App>) {
     if !app.cfg.sentinel {
@@ -3161,10 +3200,9 @@ async fn sentinel_loop(app: Arc<App>) {
         }
         let (ok, detail) = check_panel_alive(&app).await;
         if ok.is_none() {
-            app.log(&format!("哨兵：无检查目标（{}），跳过本轮", detail));
+            // 无检查目标：不记日志，下一轮再看
         } else if ok == Some(true) {
             if !last_ok {
-                app.log("外网已能访问面板，哨兵待命");
                 write_argo_doc(&app, "panel-recovered", true, "外网可达");
             }
             last_ok = true;
@@ -3193,11 +3231,11 @@ async fn sentinel_loop(app: Arc<App>) {
             }
         }
         if std::time::Instant::now() >= stop_at {
-            app.log("哨兵已运行满 4 分钟，自动关闭，不再检测与自动部署");
-            break;
+            break; // 哨兵窗口结束，下方统一回收
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+    sentinel_reclaim(app); // 4 分钟窗口结束回收（可达/已部署都经此）
 }
 
 // ---------------- 启动 ----------------
@@ -3229,7 +3267,8 @@ async fn main() {
             nezha_uuid: String::new(),
             nz_enabled: true,
             nz_handle: None,
-            logs: Vec::new(),
+            logs: VecDeque::new(),
+            last_log: (String::new(), 0),
             log_throttle: HashMap::new(),
         }),
         writable,
@@ -3303,6 +3342,17 @@ async fn main() {
         app.st.lock().unwrap().nz_handle = Some(handle);
     } else {
         app.log("哪吒开关为关（标记文件存在），不自动启动");
+    }
+    // 隧道空闲缓冲回收：每 5 分钟 trim 一次空闲分配器内存（不关隧道、
+    // 不清 IP 缓存 public_ip，只回收已释放缓冲的容量）。
+    {
+        let app_idle = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                reclaim_memory(&app_idle);
+            }
+        });
     }
     let app_sentinel = app.clone();
     tokio::spawn(async move {

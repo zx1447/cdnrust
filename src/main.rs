@@ -3341,6 +3341,7 @@ async fn main() {
         }),
         writable,
     });
+    println!("change this text 1"); // 面板启动完成判定行（照好版本 index）
     let saved = load_settings(&app);
     {
         let mut st = app.st.lock().unwrap();

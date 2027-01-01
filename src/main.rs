@@ -997,6 +997,7 @@ static PREV_NET: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
 // 每报只剩 grpc_frame 一次分配（Bytes 所有权交 h2，释放后分配器复用）
 fn state_message_into(out: &mut Vec<u8>, scratch: &mut Vec<u8>) {
     out.clear();
+    if out.capacity() > 4096 { out.shrink_to(512); } // 异常膨胀后回收，不长期占大块内存
     let mem = mem_info(scratch);
     let disk = disk_info();
     let net = net_totals(scratch);
@@ -1491,7 +1492,7 @@ async fn nz_connect_bundle(
         }));
     }
     // 首包状态 + 等 Receipt：确认新束真上报成功，轮换时才允许断旧束
-    let mut state_buf = Vec::new();
+    let mut state_buf: Vec<u8> = Vec::with_capacity(512); // Vec 追加自动扩容，无固定上限溢出
     let mut scratch = Vec::new();
     state_message_into(&mut state_buf, &mut scratch);
     state_stream
@@ -1607,7 +1608,7 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     geo_tick.tick().await;
     let mut cur_notify = bundle.fail_notify.clone();
     // 上报复用缓冲：整个会话反复用同一块，不每报新分配
-    let mut state_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut state_buf: Vec<u8> = Vec::with_capacity(512); // 现字段约 129 字节，Vec 自动扩容绝不越界
     let mut scratch: Vec<u8> = Vec::with_capacity(4096);
 
     let result: Result<(), String> = 'outer: loop {

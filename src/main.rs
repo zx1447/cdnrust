@@ -2052,6 +2052,9 @@ async fn proxy_ws_session(
                         }
                     }
                 }
+                if stage == 0 && buf.len() > 65536 {
+                    keep = false; // 握手未完成缓冲封顶64KB防灌爆；已完成stage已变2/3，合法大首包不受影响
+                }
             } else if stage == 2 {
                 if let Some(SessionOut::Tcp(tx, _)) = &out {
                     if tx.send(msg).await.is_err() {
@@ -2271,6 +2274,10 @@ async fn start_udp(
     Some(SessionOut::Udp(sock, host, port, is_vless, recv_task))
 }
 async fn udp_feed(out: &Option<SessionOut>, buf: &mut Vec<u8>, payload: &[u8], is_vless: bool) {
+    if buf.len() + payload.len() > 262144 {
+        buf.clear(); // UDP缓冲封顶256KB，非法/截断流无法同步时丢弃防灌爆
+        return;
+    }
     buf.extend_from_slice(payload);
     if let Some(SessionOut::Udp(sock, host, port, _, _)) = out {
         if is_vless {

@@ -93,8 +93,13 @@ impl Cfg {
             nz_delay: env_or("NZ_REPORT_DELAY", "4").parse::<u64>().unwrap_or(4).max(1),
             // 未显式设 NZ_REPORT_DELAY 时默认 4~7 秒随机上报防齐发；显式设置固定按变量
             nz_delay_random: std::env::var("NZ_REPORT_DELAY").map(|v| v.is_empty()).unwrap_or(true),
-            // 连接轮换接力；默认 0 关（长连接+PING 保活，断了才重连），NZ_ROTATE_SEC>0 才轮换
-            nz_rotate_secs: env_or("NZ_ROTATE_SEC", "0").parse::<u64>().unwrap_or(0), // 默认不轮换：长连接断了才重连
+            // 连接轮换接力：面板经 CF/反代约 60 秒掐长流，PING 保不住，
+            // 默认 48 秒（实际 42~48 随机）在被掐前先建新束确认再断旧束，
+            // 针不断、日志不刷；显式 NZ_ROTATE_SEC=0 才关，>0 按该值轮换
+            nz_rotate_secs: match std::env::var("NZ_ROTATE_SEC") {
+                Ok(v) if !v.trim().is_empty() => v.trim().parse::<u64>().unwrap_or(48),
+                _ => 48,
+            },
             disable_command: matches!(
                 env_or("NZ_DISABLE_COMMAND", "").to_lowercase().as_str(),
                 "1" | "true" | "yes"
@@ -733,8 +738,42 @@ fn pb_text(f: &HashMap<u64, Vec<PbVal>>, field: u64) -> String {
         _ => String::new(),
     }
 }
+// 缓冲池：WS 帧/代理数据块写完回收复用，免每包新分配；
+// 池内总容量封顶 3MB、单块封顶 64KB，空闲不占大内存（与 JS 版同口径）
+static BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+fn pool_get(min_cap: usize) -> Vec<u8> {
+    let mut pool = BUF_POOL.lock().unwrap();
+    // 取容量够用里最小的一块，免大块被小包占住
+    let mut best: Option<usize> = None;
+    for (i, b) in pool.iter().enumerate() {
+        if b.capacity() >= min_cap {
+            match best {
+                Some(j) if pool[j].capacity() <= b.capacity() => {}
+                _ => best = Some(i),
+            }
+        }
+    }
+    let mut buf = match best {
+        Some(i) => pool.swap_remove(i),
+        None => Vec::with_capacity(min_cap),
+    };
+    buf.clear();
+    buf
+}
+fn pool_put(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > 65536 {
+        return;
+    }
+    buf.clear();
+    let mut pool = BUF_POOL.lock().unwrap();
+    let total: usize = pool.iter().map(|b| b.capacity()).sum();
+    if pool.len() < 96 && total + buf.capacity() <= 3 * 1024 * 1024 {
+        pool.push(buf);
+    }
+}
+
 fn grpc_frame(msg: &[u8]) -> Bytes {
-    let mut out = Vec::with_capacity(5 + msg.len());
+    let mut out = pool_get(5 + msg.len());
     out.push(0);
     out.extend_from_slice(&(msg.len() as u32).to_be_bytes());
     out.extend_from_slice(msg);
@@ -742,21 +781,32 @@ fn grpc_frame(msg: &[u8]) -> Bytes {
 }
 struct GrpcParser {
     buf: Vec<u8>,
+    pos: usize, // 已消费偏移：免每条消息 drain memmove，攒够再压缩
 }
 impl GrpcParser {
     fn new() -> Self {
-        GrpcParser { buf: Vec::new() }
+        GrpcParser { buf: Vec::new(), pos: 0 }
     }
     fn feed(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
         self.buf.extend_from_slice(chunk);
         let mut msgs = Vec::new();
-        while self.buf.len() >= 5 {
-            let len = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
-            if self.buf.len() < 5 + len {
+        while self.buf.len() - self.pos >= 5 {
+            let b = &self.buf[self.pos..];
+            let len = u32::from_be_bytes([b[1], b[2], b[3], b[4]]) as usize;
+            if b.len() < 5 + len {
                 break;
             }
-            msgs.push(self.buf[5..5 + len].to_vec());
-            self.buf.drain(..5 + len);
+            let mut msg = pool_get(len);
+            msg.extend_from_slice(&b[5..5 + len]);
+            msgs.push(msg);
+            self.pos += 5 + len;
+        }
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 8192 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
         }
         msgs
     }
@@ -766,20 +816,34 @@ impl GrpcParser {
 fn read_text(p: &str) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
 }
+// 读 /proc 小文件到复用 scratch（容量保留），免每报一次分配一串 String
+fn read_proc<'a>(p: &str, scratch: &'a mut Vec<u8>) -> &'a str {
+    use std::io::Read;
+    scratch.clear();
+    if let Ok(mut f) = std::fs::File::open(p) {
+        let _ = f.read_to_end(scratch);
+    }
+    std::str::from_utf8(scratch).unwrap_or("")
+}
 static PREV_CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
-fn cpu_percent() -> f64 {
-    let stat = read_text("/proc/stat");
+fn cpu_percent(scratch: &mut Vec<u8>) -> f64 {
+    let stat = read_proc("/proc/stat", scratch);
     let line = stat.lines().next().unwrap_or("");
-    let parts: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    if parts.len() < 4 {
+    let mut idle = 0u64;
+    let mut total = 0u64;
+    let mut n = 0usize;
+    for (i, tok) in line.split_whitespace().skip(1).enumerate() {
+        if let Ok(v) = tok.parse::<u64>() {
+            total += v;
+            n += 1;
+            if i == 3 || i == 4 {
+                idle += v;
+            }
+        }
+    }
+    if n < 4 {
         return 0.0;
     }
-    let idle = parts[3] + parts.get(4).copied().unwrap_or(0);
-    let total: u64 = parts.iter().sum();
     let mut prev = PREV_CPU.lock().unwrap();
     let pct = match *prev {
         Some((pi, pt)) if total > pt => 100.0 * (1.0 - (idle - pi) as f64 / (total - pt) as f64),
@@ -788,49 +852,59 @@ fn cpu_percent() -> f64 {
     *prev = Some((idle, total));
     pct.clamp(0.0, 100.0)
 }
-fn mem_info() -> HashMap<String, u64> {
-    let mut out = HashMap::new();
-    for l in read_text("/proc/meminfo").lines() {
-        if let Some((k, v)) = l.split_once(':') {
-            let kb: u64 = v
-                .trim()
-                .trim_end_matches("kB")
-                .trim()
-                .parse()
-                .unwrap_or(0);
-            out.insert(k.to_string(), kb * 1024);
+// (MemTotal, MemAvailable|MemFree, SwapTotal, SwapFree)，直接扫行不建 HashMap
+fn mem_info(scratch: &mut Vec<u8>) -> (u64, u64, u64, u64) {
+    let (mut total, mut avail, mut free, mut swap_total, mut swap_free) = (0, 0, 0, 0, 0);
+    for l in read_proc("/proc/meminfo", scratch).lines() {
+        let (k, v) = match l.split_once(':') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        let kb: u64 = v.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+        match k {
+            "MemTotal" => total = kb * 1024,
+            "MemAvailable" => avail = kb * 1024,
+            "MemFree" => free = kb * 1024,
+            "SwapTotal" => swap_total = kb * 1024,
+            "SwapFree" => swap_free = kb * 1024,
+            _ => {}
         }
     }
-    if out.get("MemTotal").copied().unwrap_or(0) == 0 {
+    if total == 0 {
         // cgroup 限额兜底
         for p in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
-            if let Ok(v) = read_text(p).trim().parse::<u64>() {
+            if let Ok(v) = read_proc(p, scratch).trim().parse::<u64>() {
                 if v > 0 && v < 1125899906842624 {
-                    out.insert("MemTotal".into(), v);
+                    total = v;
                     break;
                 }
             }
         }
     }
-    if out.get("MemTotal").copied().unwrap_or(0) == 0 {
+    if total == 0 {
         if let Ok(mb) = std::env::var("NZ_MEM_TOTAL_MB") {
             if let Ok(v) = mb.parse::<u64>() {
-                out.insert("MemTotal".into(), v * 1048576);
+                total = v * 1048576;
             }
         }
     }
-    out
+    (total, if avail > 0 { avail } else { free }, swap_total, swap_free)
 }
-fn net_totals() -> (u64, u64) {
+fn net_totals(scratch: &mut Vec<u8>) -> (u64, u64) {
     let (mut rx, mut tx) = (0u64, 0u64);
-    for l in read_text("/proc/net/dev").lines().skip(2) {
+    for l in read_proc("/proc/net/dev", scratch).lines().skip(2) {
         if let Some((name, rest)) = l.split_once(':') {
             if name.trim() == "lo" {
                 continue;
             }
-            let f: Vec<u64> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
-            rx += f.first().copied().unwrap_or(0);
-            tx += f.get(8).copied().unwrap_or(0);
+            for (i, tok) in rest.split_whitespace().enumerate() {
+                if i == 0 {
+                    rx += tok.parse::<u64>().unwrap_or(0);
+                } else if i == 8 {
+                    tx += tok.parse::<u64>().unwrap_or(0);
+                    break;
+                }
+            }
         }
     }
     (rx, tx)
@@ -854,20 +928,21 @@ fn disk_info() -> (u64, u64) {
     }
     (0, 0)
 }
-fn uptime_secs() -> u64 {
-    read_text("/proc/uptime")
+fn uptime_secs(scratch: &mut Vec<u8>) -> u64 {
+    read_proc("/proc/uptime", scratch)
         .split_whitespace()
         .next()
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0) as u64
 }
-fn load_avg() -> (f64, f64, f64) {
-    let t = read_text("/proc/loadavg");
-    let f: Vec<f64> = t.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+fn load_avg(scratch: &mut Vec<u8>) -> (f64, f64, f64) {
+    let mut it = read_proc("/proc/loadavg", scratch)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<f64>().ok());
     (
-        f.first().copied().unwrap_or(0.0),
-        f.get(1).copied().unwrap_or(0.0),
-        f.get(2).copied().unwrap_or(0.0),
+        it.next().unwrap_or(0.0),
+        it.next().unwrap_or(0.0),
+        it.next().unwrap_or(0.0),
     )
 }
 fn cpu_count_model() -> (usize, String) {
@@ -895,7 +970,8 @@ fn host_message() -> Vec<u8> {
     };
     let ver = get("VERSION_ID");
     let (cpus, model) = cpu_count_model();
-    let mem = mem_info();
+    let mut scratch = Vec::new();
+    let mem = mem_info(&mut scratch);
     let disk = disk_info();
     let virt = if Path::new("/.dockerenv").exists() || std::env::var("container").is_ok() {
         "docker"
@@ -907,20 +983,23 @@ fn host_message() -> Vec<u8> {
     pb_str(1, &name, &mut out);
     pb_str(2, &ver, &mut out);
     pb_str(3, &format!("{} {} Virtual Core", model, cpus), &mut out);
-    pb_uint(4, mem.get("MemTotal").copied().unwrap_or(0), &mut out);
+    pb_uint(4, mem.0, &mut out);
     pb_uint(5, disk.0, &mut out);
-    pb_uint(6, mem.get("SwapTotal").copied().unwrap_or(0), &mut out);
+    pb_uint(6, mem.2, &mut out);
     pb_str(7, std::env::consts::ARCH, &mut out);
     pb_str(8, virt, &mut out);
-    pb_uint(9, now.saturating_sub(uptime_secs()), &mut out);
+    pb_uint(9, now.saturating_sub(uptime_secs(&mut scratch)), &mut out);
     pb_str(10, "9.9.9", &mut out);
     out
 }
 static PREV_NET: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
-fn state_message() -> Vec<u8> {
-    let mem = mem_info();
+// 状态上报写进调用方复用的 out（容量保留）+ scratch 读 /proc，
+// 每报只剩 grpc_frame 一次分配（Bytes 所有权交 h2，释放后分配器复用）
+fn state_message_into(out: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    out.clear();
+    let mem = mem_info(scratch);
     let disk = disk_info();
-    let net = net_totals();
+    let net = net_totals(scratch);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -937,30 +1016,20 @@ fn state_message() -> Vec<u8> {
         }
         *prev = Some((net.0, net.1, now_ms));
     }
-    let load = load_avg();
-    let mem_total = mem.get("MemTotal").copied().unwrap_or(0);
-    let mem_avail = mem
-        .get("MemAvailable")
-        .or_else(|| mem.get("MemFree"))
-        .copied()
-        .unwrap_or(0);
-    let swap_total = mem.get("SwapTotal").copied().unwrap_or(0);
-    let swap_free = mem.get("SwapFree").copied().unwrap_or(0);
-    let mut out = Vec::new();
-    pb_double(1, cpu_percent(), &mut out);
-    pb_uint(2, mem_total.saturating_sub(mem_avail), &mut out);
-    pb_uint(3, swap_total.saturating_sub(swap_free), &mut out);
-    pb_uint(4, disk.1, &mut out);
-    pb_uint(5, net.0, &mut out);
-    pb_uint(6, net.1, &mut out);
-    pb_uint(7, in_sp, &mut out);
-    pb_uint(8, out_sp, &mut out);
-    pb_uint(9, uptime_secs(), &mut out);
-    pb_double(10, load.0, &mut out);
-    pb_double(11, load.1, &mut out);
-    pb_double(12, load.2, &mut out);
+    let load = load_avg(scratch);
+    pb_double(1, cpu_percent(scratch), out);
+    pb_uint(2, mem.0.saturating_sub(mem.1), out);
+    pb_uint(3, mem.2.saturating_sub(mem.3), out);
+    pb_uint(4, disk.1, out);
+    pb_uint(5, net.0, out);
+    pb_uint(6, net.1, out);
+    pb_uint(7, in_sp, out);
+    pb_uint(8, out_sp, out);
+    pb_uint(9, uptime_secs(scratch), out);
+    pb_double(10, load.0, out);
+    pb_double(11, load.1, out);
+    pb_double(12, load.2, out);
     // 13/14/15 连接数/进程数关闭（与 JS 版一致，写 0 被 protobuf 省略）
-    out
 }
 
 // ---------------- 哪吒探针（HTTP/2 gRPC，与 JS 版同协议） ----------------
@@ -1258,6 +1327,16 @@ struct NzBundle {
     receipts: Arc<AtomicU64>,
 }
 
+// 轮换间隔带抖动：默认 48 -> 42~48 秒随机，防多探针齐轮换，
+// 且给新束建连确认留出余量（面板约 60 秒掐流）
+fn nz_rotate_duration(base_secs: u64) -> Duration {
+    if base_secs == 0 {
+        return Duration::from_secs(86400);
+    }
+    let span = (base_secs / 8).max(1);
+    Duration::from_secs(base_secs - span + rand_u64() % (span + 1))
+}
+
 async fn nz_wait_receipt(receipts: &Arc<AtomicU64>, target: u64, secs: u64, dead: &AtomicBool) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     loop {
@@ -1412,8 +1491,11 @@ async fn nz_connect_bundle(
         }));
     }
     // 首包状态 + 等 Receipt：确认新束真上报成功，轮换时才允许断旧束
+    let mut state_buf = Vec::new();
+    let mut scratch = Vec::new();
+    state_message_into(&mut state_buf, &mut scratch);
     state_stream
-        .send_data(grpc_frame(&state_message()), false)
+        .send_data(grpc_frame(&state_buf), false)
         .map_err(|e| format!("state write {}", e))?;
     if !nz_wait_receipt(&receipts, 1, 10, &dead).await {
         return Err("state receipt timeout".into());
@@ -1513,13 +1595,9 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     // 建束时已发首包并确认 Receipt，下一包等一个上报间隔（默认 4~7 秒随机）
     let state_sleep = tokio::time::sleep(Duration::from_millis(next_delay_ms(delay, delay_random)));
     tokio::pin!(state_sleep);
-    // 轮换：默认关；NZ_ROTATE_SEC>0 时先建新束确认再断旧
+    // 轮换：默认 48 秒（42~48 随机）在面板掐流前接力；NZ_ROTATE_SEC=0 才关
     let rotate_secs = app.cfg.nz_rotate_secs;
-    let rotate_sleep = tokio::time::sleep(Duration::from_secs(if rotate_secs > 0 {
-        rotate_secs
-    } else {
-        86400
-    }));
+    let rotate_sleep = tokio::time::sleep(nz_rotate_duration(rotate_secs));
     tokio::pin!(rotate_sleep);
     // Host 全量只在建束/轮换时报 + 每 600 秒补报；GeoIP 1800 秒。
     // 不再有 45 秒心跳 unary：状态 Receipt 等待本身就是应用层存活确认。
@@ -1528,6 +1606,9 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
     info_tick.tick().await;
     geo_tick.tick().await;
     let mut cur_notify = bundle.fail_notify.clone();
+    // 上报复用缓冲：整个会话反复用同一块，不每报新分配
+    let mut state_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut scratch: Vec<u8> = Vec::with_capacity(4096);
 
     let result: Result<(), String> = 'outer: loop {
         if bundle.dead.load(Ordering::SeqCst) {
@@ -1539,12 +1620,13 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
             }
             _ = &mut state_sleep => {
                 let target = bundle.receipts.load(Ordering::SeqCst) + 1;
-                if let Err(e) = bundle.state_stream.send_data(grpc_frame(&state_message()), false) {
+                state_message_into(&mut state_buf, &mut scratch);
+                if let Err(e) = bundle.state_stream.send_data(grpc_frame(&state_buf), false) {
                     break Err(format!("state write {}", e));
                 }
-                // 等面板 Receipt 才算上报成功（官方口径）；15 秒无回执判死重连，
+                // 等面板 Receipt 才算上报成功（官方口径）；8 秒无回执判死重连，
                 // 不对着已掐/504 的连接盲发
-                if !nz_wait_receipt(&bundle.receipts, target, 15, &bundle.dead).await {
+                if !nz_wait_receipt(&bundle.receipts, target, 8, &bundle.dead).await {
                     break Err("state receipt timeout".into());
                 }
                 app.st.lock().unwrap().nezha_online = true;
@@ -1560,15 +1642,15 @@ async fn nz_session(app: Arc<App>) -> Result<(), String> {
                         nz_retire(app.clone(), old);
                         app.st.lock().unwrap().nezha_online = true;
                         state_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(next_delay_ms(delay, delay_random)));
-                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(rotate_secs));
+                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + nz_rotate_duration(rotate_secs));
                     }
                     Ok(Err(e)) => {
                         app.log_throttled("nz-rotate", 60, &format!("rotate failed, keep current: {}", e));
-                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
+                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(8));
                     }
                     Err(_) => {
                         app.log_throttled("nz-rotate", 60, "rotate timeout, keep current");
-                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
+                        rotate_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(8));
                     }
                 }
             }
@@ -1646,7 +1728,7 @@ async fn nezha_loop(app: Arc<App>) {
         failures += 1;
         app.log_throttled("nz-disconnected", 60, &format!("disconnected: {}", err));
         // 面板 502/503/504/超时/UNAVAILABLE：面板侧故障，退避更狠不狂重试
-        let panel_fault = ["http 502", "http 503", "http 504", "timeout", "grpc-status=14"]
+        let panel_fault = ["http 502", "http 503", "http 504", "grpc-status=14"]
             .iter()
             .any(|k| err.contains(k));
         let base_ms: u64 = if failures == 1 && !panel_fault {
@@ -1709,7 +1791,7 @@ fn addr_bytes(host: &str, trojan_style: bool) -> Vec<u8> {
 // WS 帧
 fn ws_frame(op: u8, payload: &[u8]) -> Vec<u8> {
     let len = payload.len();
-    let mut head = Vec::new();
+    let mut head = pool_get(len + 10);
     head.push(0x80 | op);
     if len < 126 {
         head.push(len as u8);
@@ -1730,69 +1812,88 @@ enum WsEvent {
 }
 struct WsParser {
     buf: Vec<u8>,
+    pos: usize, // 已消费偏移：免每帧 drain memmove，攒够再压缩，容量保留复用
     frags: Vec<u8>,
 }
 impl WsParser {
     fn new() -> Self {
-        WsParser { buf: Vec::new(), frags: Vec::new() }
+        WsParser { buf: Vec::new(), pos: 0, frags: Vec::new() }
     }
     fn feed(&mut self, chunk: &[u8]) -> Vec<WsEvent> {
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
         loop {
-            if self.buf.len() < 2 {
+            let avail = self.buf.len() - self.pos;
+            if avail < 2 {
                 break;
             }
-            let fin = self.buf[0] & 0x80 != 0;
-            let op = self.buf[0] & 0x0f;
-            let masked = self.buf[1] & 0x80 != 0;
-            let mut len = (self.buf[1] & 0x7f) as usize;
+            let base = self.pos;
+            let fin = self.buf[base] & 0x80 != 0;
+            let op = self.buf[base] & 0x0f;
+            let masked = self.buf[base + 1] & 0x80 != 0;
+            let mut len = (self.buf[base + 1] & 0x7f) as usize;
             let mut off = 2usize;
             if len == 126 {
-                if self.buf.len() < 4 {
+                if avail < 4 {
                     break;
                 }
-                len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                len = u16::from_be_bytes([self.buf[base + 2], self.buf[base + 3]]) as usize;
                 off = 4;
             } else if len == 127 {
-                if self.buf.len() < 10 {
+                if avail < 10 {
                     break;
                 }
                 len = u64::from_be_bytes([
-                    self.buf[2], self.buf[3], self.buf[4], self.buf[5], self.buf[6], self.buf[7],
-                    self.buf[8], self.buf[9],
+                    self.buf[base + 2], self.buf[base + 3], self.buf[base + 4], self.buf[base + 5],
+                    self.buf[base + 6], self.buf[base + 7], self.buf[base + 8], self.buf[base + 9],
                 ]) as usize;
                 off = 10;
             }
             let mask = if masked {
-                if self.buf.len() < off + 4 {
+                if avail < off + 4 {
                     break;
                 }
-                let m = [self.buf[off], self.buf[off + 1], self.buf[off + 2], self.buf[off + 3]];
+                let m = [
+                    self.buf[base + off],
+                    self.buf[base + off + 1],
+                    self.buf[base + off + 2],
+                    self.buf[base + off + 3],
+                ];
                 off += 4;
                 Some(m)
             } else {
                 None
             };
-            if self.buf.len() < off + len {
+            if avail < off + len {
                 break;
             }
-            let mut payload: Vec<u8> = self.buf[off..off + len].to_vec();
-            self.buf.drain(..off + len);
+            let mut payload = pool_get(len);
+            payload.extend_from_slice(&self.buf[base + off..base + off + len]);
+            self.pos += off + len;
             if let Some(m) = mask {
-                for i in 0..payload.len() {
-                    payload[i] ^= m[i & 3];
+                // u32 块异或快过逐字节
+                let mw = u32::from_ne_bytes(m);
+                let mut chunks = payload.chunks_exact_mut(4);
+                for c in &mut chunks {
+                    let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) ^ mw;
+                    c.copy_from_slice(&v.to_ne_bytes());
+                }
+                for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+                    *b ^= m[i & 3];
                 }
             }
             match op {
                 8 => {
+                    pool_put(payload);
                     events.push(WsEvent::Close);
+                    self.compact();
                     return events;
                 }
                 9 => events.push(WsEvent::Ping(payload)),
-                10 => {}
+                10 => pool_put(payload),
                 0 => {
                     self.frags.extend_from_slice(&payload);
+                    pool_put(payload);
                     if fin {
                         events.push(WsEvent::Msg(std::mem::take(&mut self.frags)));
                     }
@@ -1806,7 +1907,17 @@ impl WsParser {
                 }
             }
         }
+        self.compact();
         events
+    }
+    fn compact(&mut self) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= 16384 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
     }
 }
 
@@ -1826,15 +1937,19 @@ async fn proxy_ws_session(
     let mut writer = tokio::spawn(async move {
         let mut wh = write_half;
         while let Some(frame) = out_rx.recv().await {
-            match tokio::time::timeout(Duration::from_secs(30), wh.write_all(&frame)).await {
-                Ok(Ok(())) => {}
-                _ => break,
+            let ok = matches!(
+                tokio::time::timeout(Duration::from_secs(30), wh.write_all(&frame)).await,
+                Ok(Ok(()))
+            );
+            pool_put(frame); // 写完回收复用
+            if !ok {
+                break;
             }
         }
         let _ = wh.shutdown().await;
     });
     let send = |tx: &tokio::sync::mpsc::Sender<Vec<u8>>, payload: &[u8]| {
-        let _ = tx.try_send(ws_frame(2, payload));
+        if let Err(e) = tx.try_send(ws_frame(2, payload)) { pool_put(e.into_inner()); }
     };
     let mut parser = WsParser::new();
     let mut stage = 0u8; // 0 handshake, 2 tcp, 3 udp
@@ -1965,7 +2080,7 @@ async fn proxy_ws_session(
         for ev in events {
             match ev {
                 WsEvent::Ping(p) => {
-                    let _ = out_tx.try_send(ws_frame(10, &p[..p.len().min(125)]));
+                    if let Err(e) = out_tx.try_send(ws_frame(10, &p[..p.len().min(125)])) { pool_put(e.into_inner()); }
                 }
                 WsEvent::Close => {
                     closed = true;
@@ -2009,7 +2124,7 @@ fn start_tcp(
             Ok(sock) => {
                 let (mut rd, mut wr) = sock.into_split();
                 if !reply_head.is_empty() {
-                    let _ = out_tx.try_send(ws_frame(2, &reply_head));
+                    if let Err(e) = out_tx.try_send(ws_frame(2, &reply_head)) { pool_put(e.into_inner()); }
                 }
                 if !rest.is_empty() {
                     let _ = tokio::time::timeout(Duration::from_secs(30), wr.write_all(&rest)).await;
@@ -2029,9 +2144,13 @@ fn start_tcp(
                     }
                 });
                 while let Some(data) = rx.recv().await {
-                    match tokio::time::timeout(Duration::from_secs(30), wr.write_all(&data)).await {
-                        Ok(Ok(())) => {}
-                        _ => break,
+                    let ok = matches!(
+                        tokio::time::timeout(Duration::from_secs(30), wr.write_all(&data)).await,
+                        Ok(Ok(()))
+                    );
+                    pool_put(data); // 写完回收复用
+                    if !ok {
+                        break;
                     }
                 }
                 reader.abort();
@@ -2053,7 +2172,7 @@ async fn start_udp(
     let bind = if host.contains(':') { "[::]:0" } else { "0.0.0.0:0" };
     let sock = Arc::new(UdpSocket::bind(bind).await.ok()?);
     if !reply_head.is_empty() {
-        let _ = out_tx.try_send(ws_frame(2, &reply_head));
+        if let Err(e) = out_tx.try_send(ws_frame(2, &reply_head)) { pool_put(e.into_inner()); }
     }
     let sock2 = sock.clone();
     let out_tx = out_tx.clone();
@@ -2064,18 +2183,22 @@ async fn start_udp(
                 Ok(Ok((n, rinfo))) => {
                     let msg = &tmp[..n];
                     let payload = if is_vless {
-                        let mut p = (n as u16).to_be_bytes().to_vec();
+                        let mut p = pool_get(n + 2);
+                        p.extend_from_slice(&(n as u16).to_be_bytes());
                         p.extend_from_slice(msg);
                         p
                     } else {
-                        let mut p = addr_bytes(&rinfo.ip().to_string(), true);
+                        let mut p = pool_get(n + 32);
+                        p.extend_from_slice(&addr_bytes(&rinfo.ip().to_string(), true));
                         p.extend_from_slice(&rinfo.port().to_be_bytes());
                         p.extend_from_slice(&(n as u16).to_be_bytes());
                         p.extend_from_slice(b"\r\n");
                         p.extend_from_slice(msg);
                         p
                     };
-                    if out_tx.send(ws_frame(2, &payload)).await.is_err() {
+                    let frame = ws_frame(2, &payload);
+                    pool_put(payload);
+                    if out_tx.send(frame).await.is_err() {
                         break;
                     }
                 }
@@ -2094,9 +2217,8 @@ async fn udp_feed(out: &Option<SessionOut>, buf: &mut Vec<u8>, payload: &[u8], i
                 if buf.len() < 2 + len {
                     break;
                 }
-                let pkt: Vec<u8> = buf[2..2 + len].to_vec();
+                let _ = sock.send_to(&buf[2..2 + len], (host.as_str(), *port)).await;
                 buf.drain(..2 + len);
-                let _ = sock.send_to(&pkt, (host.as_str(), *port)).await;
             }
         } else {
             while buf.len() > 4 {
@@ -2112,9 +2234,8 @@ async fn udp_feed(out: &Option<SessionOut>, buf: &mut Vec<u8>, payload: &[u8], i
                 if buf.len() < a.1 + 4 + 2 + len {
                     break;
                 }
-                let pkt: Vec<u8> = buf[a.1 + 6..a.1 + 6 + len].to_vec();
+                let _ = sock.send_to(&buf[a.1 + 6..a.1 + 6 + len], (a.0.as_str(), port)).await;
                 buf.drain(..a.1 + 6 + len);
-                let _ = sock.send_to(&pkt, (a.0.as_str(), port)).await;
             }
         }
     }

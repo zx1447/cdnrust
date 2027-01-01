@@ -1922,8 +1922,22 @@ impl WsParser {
     }
 }
 
+fn tcp_idle_ms() -> u64 {
+    // 默认30分钟无收发断开，PX_TCP_IDLE_MS 可调，0=关
+    match std::env::var("PX_TCP_IDLE_MS") {
+        Ok(v) => match v.trim().parse::<i64>() {
+            Ok(n) if n <= 0 => 0,
+            Ok(n) => (n as u64).max(1000),
+            Err(_) => 1800000,
+        },
+        Err(_) => 1800000,
+    }
+}
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 enum SessionOut {
-    Tcp(tokio::sync::mpsc::Sender<Vec<u8>>),
+    Tcp(tokio::sync::mpsc::Sender<Vec<u8>>, Arc<AtomicBool>), // tx, dead(空闲超时/出站失败后通知主循环关连接)
     Udp(Arc<UdpSocket>, String, u16, bool, tokio::task::JoinHandle<()>), // socket, dest, is_vless, recv task
 }
 async fn proxy_ws_session(
@@ -2039,7 +2053,7 @@ async fn proxy_ws_session(
                     }
                 }
             } else if stage == 2 {
-                if let Some(SessionOut::Tcp(tx)) = &out {
+                if let Some(SessionOut::Tcp(tx, _)) = &out {
                     if tx.send(msg).await.is_err() {
                         keep = false;
                     }
@@ -2065,16 +2079,31 @@ async fn proxy_ws_session(
         }
     }
     let mut initial = head;
+    let mut last_client_read = tokio::time::Instant::now();
     loop {
+        if let Some(SessionOut::Tcp(_, dead)) = &out {
+            if dead.load(Ordering::Relaxed) {
+                break; // TCP 空闲超时/出站失败，关掉整个会话
+            }
+        }
         let events = if !initial.is_empty() {
             let chunk = std::mem::take(&mut initial);
             parser.feed(&chunk)
         } else {
             let mut tmp = [0u8; 16384];
-            match tokio::time::timeout(Duration::from_secs(300), read_half.read(&mut tmp)).await {
+            match tokio::time::timeout(Duration::from_secs(1), read_half.read(&mut tmp)).await {
                 Ok(Ok(0)) => break,
-                Ok(Ok(n)) => parser.feed(&tmp[..n]),
-                _ => break,
+                Ok(Ok(n)) => {
+                    last_client_read = tokio::time::Instant::now();
+                    parser.feed(&tmp[..n])
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if last_client_read.elapsed() > Duration::from_secs(300) {
+                        break; // 客户端静默300秒，原口径不变
+                    }
+                    Vec::new()
+                }
             }
         };
         let mut closed = false;
@@ -2120,6 +2149,10 @@ fn start_tcp(
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let out_tx = out_tx.clone();
     let app = app.clone();
+    let dead = Arc::new(AtomicBool::new(false));
+    let dead2 = dead.clone();
+    let idle_ms = tcp_idle_ms();
+    let last_active = Arc::new(AtomicU64::new(now_ms()));
     tokio::spawn(async move {
         match tcp_connect(&host, port).await {
             Ok(sock) => {
@@ -2128,40 +2161,68 @@ fn start_tcp(
                     if let Err(e) = out_tx.try_send(ws_frame(2, &reply_head)) { pool_put(e.into_inner()); }
                 }
                 if !rest.is_empty() {
+                    last_active.store(now_ms(), Ordering::Relaxed);
                     let _ = tokio::time::timeout(Duration::from_secs(30), wr.write_all(&rest)).await;
                 }
+                let check = if idle_ms == 0 {
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::from_millis((idle_ms / 4).clamp(100, 5000))
+                };
                 let out_tx2 = out_tx.clone();
+                let last_r = last_active.clone();
+                let dead_r = dead2.clone();
                 let reader = tokio::spawn(async move {
                     let mut tmp = [0u8; 16384];
                     loop {
-                        match rd.read(&mut tmp).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
+                        match tokio::time::timeout(check, rd.read(&mut tmp)).await {
+                            Ok(Ok(0)) | Ok(Err(_)) => break,
+                            Ok(Ok(n)) => {
+                                last_r.store(now_ms(), Ordering::Relaxed);
                                 if out_tx2.send(ws_frame(2, &tmp[..n])).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                if idle_ms > 0 && now_ms().saturating_sub(last_r.load(Ordering::Relaxed)) > idle_ms {
+                                    dead_r.store(true, Ordering::Relaxed);
                                     break;
                                 }
                             }
                         }
                     }
                 });
-                while let Some(data) = rx.recv().await {
-                    let ok = matches!(
-                        tokio::time::timeout(Duration::from_secs(30), wr.write_all(&data)).await,
-                        Ok(Ok(()))
-                    );
-                    pool_put(data); // 写完回收复用
-                    if !ok {
-                        break;
+                loop {
+                    match tokio::time::timeout(check, rx.recv()).await {
+                        Ok(Some(data)) => {
+                            last_active.store(now_ms(), Ordering::Relaxed);
+                            let ok = matches!(
+                                tokio::time::timeout(Duration::from_secs(30), wr.write_all(&data)).await,
+                                Ok(Ok(()))
+                            );
+                            pool_put(data); // 写完回收复用
+                            if !ok {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            if idle_ms > 0 && now_ms().saturating_sub(last_active.load(Ordering::Relaxed)) > idle_ms {
+                                dead2.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
                     }
                 }
                 reader.abort();
             }
             Err(e) => {
+                dead2.store(true, Ordering::Relaxed);
                 app.log_throttled("proxy-out", 60, &format!("代理出站失败 {}:{} {}", host, port, e));
             }
         }
     });
-    SessionOut::Tcp(tx)
+    SessionOut::Tcp(tx, dead)
 }
 async fn start_udp(
     out_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
